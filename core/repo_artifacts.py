@@ -1,4 +1,4 @@
-"""Repository-scoped artifacts for the Anthropic-style harness."""
+"""Repository-scoped artifacts for the single-repo development harness."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 
 PROJECT_SPEC_FILENAME = "project_spec.md"
@@ -16,6 +16,21 @@ PROGRESS_FILENAME = "claude-progress.txt"
 INIT_SCRIPT_FILENAME = "init.sh"
 INTERNAL_DIRNAME = ".agent_harness"
 SESSION_PROMPTS_DIRNAME = "session_prompts"
+SESSION_OUTCOMES_DIRNAME = "session_outcomes"
+
+
+WORK_ITEM_PENDING = "pending"
+WORK_ITEM_IN_PROGRESS = "in_progress"
+WORK_ITEM_COMPLETED = "completed"
+WORK_ITEM_BLOCKED = "blocked"
+WORK_ITEM_FAILED = "failed"
+VALID_WORK_ITEM_STATUSES = {
+    WORK_ITEM_PENDING,
+    WORK_ITEM_IN_PROGRESS,
+    WORK_ITEM_COMPLETED,
+    WORK_ITEM_BLOCKED,
+    WORK_ITEM_FAILED,
+}
 
 
 def utc_timestamp() -> str:
@@ -30,21 +45,47 @@ def session_timestamp() -> str:
 
 @dataclass
 class FeatureItem:
-    """Single end-to-end feature tracked by the harness."""
+    """Single work item tracked by the harness.
+
+    The file name remains ``feature_list.json`` for compatibility, but each item
+    is now structured as an executable work item with explicit acceptance and
+    verification fields.
+    """
 
     id: str
     priority: int
+    title: str
     description: str
-    steps: list[str]
-    passes: bool = False
+    acceptance_criteria: list[str]
+    verification_commands: list[str] = field(default_factory=list)
+    status: str = WORK_ITEM_PENDING
     notes: str | None = None
     last_updated: str | None = None
+
+    @property
+    def steps(self) -> list[str]:
+        """Return legacy ``steps`` compatibility view."""
+        return list(self.acceptance_criteria)
+
+    @property
+    def passes(self) -> bool:
+        """Return legacy ``passes`` compatibility view."""
+        return self.status == WORK_ITEM_COMPLETED
+
+    @passes.setter
+    def passes(self, value: bool) -> None:
+        """Map legacy ``passes`` writes onto the structured status field."""
+        self.status = WORK_ITEM_COMPLETED if value else WORK_ITEM_PENDING
 
     def to_dict(self) -> dict:
         return {
             "id": self.id,
             "priority": self.priority,
+            "title": self.title,
             "description": self.description,
+            "acceptance_criteria": self.acceptance_criteria,
+            "verification_commands": self.verification_commands,
+            "status": self.status,
             "steps": self.steps,
             "passes": self.passes,
             "notes": self.notes,
@@ -53,12 +94,34 @@ class FeatureItem:
 
     @classmethod
     def from_dict(cls, data: dict) -> "FeatureItem":
+        raw_status = data.get("status")
+        if bool(data.get("passes", False)):
+            raw_status = WORK_ITEM_COMPLETED
+        elif raw_status is None:
+            raw_status = WORK_ITEM_PENDING
+        normalized_status = str(raw_status).lower()
+        if normalized_status not in VALID_WORK_ITEM_STATUSES:
+            normalized_status = WORK_ITEM_PENDING
+
+        description = data["description"]
+        acceptance_criteria = list(
+            data.get("acceptance_criteria") or data.get("steps") or []
+        )
+        if not acceptance_criteria:
+            acceptance_criteria = [
+                f"Implement the repository change required for '{description}'.",
+                "Keep the repository baseline passing after the change.",
+                "Record the result in progress notes and leave the repo clean.",
+            ]
+
         return cls(
             id=data["id"],
             priority=int(data["priority"]),
-            description=data["description"],
-            steps=list(data.get("steps", [])),
-            passes=bool(data.get("passes", False)),
+            title=data.get("title") or _title_from_description(description),
+            description=description,
+            acceptance_criteria=acceptance_criteria,
+            verification_commands=list(data.get("verification_commands", [])),
+            status=normalized_status,
             notes=data.get("notes"),
             last_updated=data.get("last_updated"),
         )
@@ -66,9 +129,9 @@ class FeatureItem:
 
 @dataclass
 class FeatureCatalog:
-    """Persistent feature list for a repository."""
+    """Persistent work item list for a repository."""
 
-    version: int = 1
+    version: int = 2
     generated_at: str = field(default_factory=utc_timestamp)
     project_summary: str = ""
     features: list[FeatureItem] = field(default_factory=list)
@@ -98,7 +161,7 @@ class FeatureCatalog:
         return sorted(self.features, key=lambda item: (-item.priority, item.id))
 
     def next_pending_feature(self) -> FeatureItem | None:
-        """Return the next unfinished feature."""
+        """Return the next unfinished work item."""
         for feature in self.sorted_features():
             if not feature.passes:
                 return feature
@@ -114,11 +177,15 @@ class FeatureCatalog:
     def counts(self) -> dict[str, int]:
         """Return aggregate completion counts."""
         passed = sum(1 for feature in self.features if feature.passes)
+        in_progress = sum(
+            1 for feature in self.features if feature.status == WORK_ITEM_IN_PROGRESS
+        )
         total = len(self.features)
         return {
             "total": total,
             "passed": passed,
             "remaining": total - passed,
+            "in_progress": in_progress,
         }
 
 
@@ -152,11 +219,16 @@ class RepoArtifacts:
     def session_prompts_dir(self) -> Path:
         return self.internal_dir / SESSION_PROMPTS_DIRNAME
 
+    @property
+    def session_outcomes_dir(self) -> Path:
+        return self.internal_dir / SESSION_OUTCOMES_DIRNAME
+
     def ensure_repo(self) -> None:
         """Ensure the repository path exists."""
         self.repo_path.mkdir(parents=True, exist_ok=True)
         self.internal_dir.mkdir(parents=True, exist_ok=True)
         self.session_prompts_dir.mkdir(parents=True, exist_ok=True)
+        self.session_outcomes_dir.mkdir(parents=True, exist_ok=True)
 
     def write_project_spec(self, spec_text: str) -> None:
         """Write the project specification."""
@@ -188,6 +260,7 @@ class RepoArtifacts:
         next_step: str,
         feature_id: str | None = None,
         session_id: str | None = None,
+        qa_summary: str | None = None,
     ) -> None:
         """Append a structured progress entry."""
         lines = [
@@ -195,6 +268,7 @@ class RepoArtifacts:
             f"- Session: {session_id or 'n/a'}",
             f"- Feature: {feature_id or 'n/a'}",
             f"- Summary: {summary}",
+            f"- QA: {qa_summary or 'overall=not_run; failure_stage=n/a'}",
             f"- Verification: {verification}",
             f"- Risks: {risks}",
             f"- Next: {next_step}",
@@ -221,6 +295,22 @@ class RepoArtifacts:
         prompt_path = self.session_prompts_dir / f"{session_id}.md"
         prompt_path.write_text(content.strip() + "\n", encoding="utf-8")
         return prompt_path
+
+    def write_session_outcome_data(self, session_id: str, data: dict[str, Any]) -> Path:
+        """Persist a structured session outcome under the internal workspace."""
+        outcome_path = self.session_outcomes_dir / f"{session_id}.json"
+        outcome_path.write_text(
+            json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        return outcome_path
+
+    def load_latest_session_outcome_data(self) -> dict[str, Any] | None:
+        """Load the most recent persisted session outcome."""
+        outcome_paths = sorted(self.session_outcomes_dir.glob("*.json"))
+        if not outcome_paths:
+            return None
+        return json.loads(outcome_paths[-1].read_text(encoding="utf-8"))
 
     def validate_required_files(self) -> None:
         """Raise if required harness files are missing."""
@@ -265,11 +355,26 @@ def _normalized_spec_lines(spec_text: str) -> list[str]:
     return sentence_candidates
 
 
-def build_feature_catalog(spec_text: str) -> FeatureCatalog:
-    """Generate a deterministic feature catalog from the project spec."""
+def _title_from_description(description: str, max_words: int = 8) -> str:
+    """Build a short title for display from a longer description."""
+    words = re.split(r"\s+", description.strip())
+    title = " ".join(word for word in words if word)[:80].strip()
+    if not title:
+        return "Untitled work item"
+    if len(words) > max_words:
+        return " ".join(words[:max_words])
+    return title
+
+
+def build_feature_catalog(
+    spec_text: str,
+    default_verification_commands: Iterable[str] | None = None,
+) -> FeatureCatalog:
+    """Generate a deterministic work item catalog from the project spec."""
     raw_items = _normalized_spec_lines(spec_text)
     seen: set[str] = set()
     features: list[FeatureItem] = []
+    verification_commands = list(default_verification_commands or [])
 
     for index, item in enumerate(raw_items, start=1):
         normalized = re.sub(r"\s+", " ", item).strip()
@@ -280,12 +385,14 @@ def build_feature_catalog(spec_text: str) -> FeatureCatalog:
             FeatureItem(
                 id=f"feat-{index:03d}",
                 priority=max(1, 100 - index),
+                title=_title_from_description(normalized),
                 description=normalized,
-                steps=[
-                    f"Inspect the current code paths related to '{normalized}'.",
-                    f"Implement or refine the repo behavior needed for '{normalized}'.",
-                    f"Verify '{normalized}' through repository smoke tests or targeted checks.",
+                acceptance_criteria=[
+                    f"The repository behavior required for '{normalized}' is implemented.",
+                    "The selected work item passes its configured verification commands.",
+                    "Progress notes and git history reflect the completed work item.",
                 ],
+                verification_commands=verification_commands,
             )
         )
 
@@ -295,14 +402,16 @@ def build_feature_catalog(spec_text: str) -> FeatureCatalog:
             FeatureItem(
                 id="feat-001",
                 priority=100,
+                title="Incremental verified implementation",
                 description=fallback,
-                steps=[
+                acceptance_criteria=[
                     "Inspect the existing repository baseline.",
                     "Implement the highest-value missing functionality.",
                     "Verify the baseline and leave the repo in a clean state.",
                 ],
+                verification_commands=verification_commands,
             )
         )
 
-    summary = features[0].description
+    summary = features[0].title
     return FeatureCatalog(project_summary=summary, features=features)

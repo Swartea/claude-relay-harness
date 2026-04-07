@@ -1,10 +1,11 @@
 """Core module exports for the repository harness."""
 
-from core.agent_loop import AgentLoop
-from core.checkpoint import CheckpointManager
-from core.config import HarnessConfig
-from core.repo_artifacts import FeatureCatalog, FeatureItem, RepoArtifacts
-from core.repo_harness import HarnessStatus, RepositoryHarness, SessionOutcome
+from .agent_loop import AgentLoop
+from .checkpoint import CheckpointManager
+from .config import HarnessConfig
+from .harness_types import HarnessStatus, InitializationResult, SessionOutcome
+from .repo_artifacts import FeatureCatalog, FeatureItem, RepoArtifacts
+from .repo_harness import RepositoryHarness
 
 __all__ = [
     "AgentLoop",
@@ -13,6 +14,7 @@ __all__ = [
     "FeatureItem",
     "HarnessConfig",
     "HarnessStatus",
+    "InitializationResult",
     "RepoArtifacts",
     "RepositoryHarness",
     "SessionOutcome",

@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""Quick start script for the demo agent."""
-
-import sys
-from pathlib import Path
-
-project_root = Path(__file__).parent.parent
-sys.path.insert(0, str(project_root))
+"""Quick start module for the demo agent."""
 
 from examples.demo_agent import run_demo
 

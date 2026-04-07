@@ -28,7 +28,7 @@ setup(
     },
     entry_points={
         "console_scripts": [
-            "agent-harness=main:main",
+            "agent-harness=core.cli:main",
         ],
     },
     classifiers=[

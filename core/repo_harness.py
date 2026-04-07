@@ -1,63 +1,69 @@
-"""Anthropic-style repository harness with initializer and coding sessions."""
+"""Repository-scoped harness orchestration for single-repo development workflows."""
 
 from __future__ import annotations
 
 import os
-import shlex
 import subprocess
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
-from core.logger import setup_logger
-from core.repo_artifacts import (
-    FeatureCatalog,
-    FeatureItem,
-    RepoArtifacts,
-    build_feature_catalog,
-    session_timestamp,
+from .agent_command import AgentCommandRunner
+from .extensions import (
+    AGENT_HARNESS_CONTRACT_BUILDER_ENV,
+    AGENT_HARNESS_EVALUATOR_ENV,
+    AGENT_HARNESS_PLANNER_ENV,
+    DefaultContractBuilder,
+    EvaluationResult,
+    NullEvaluator,
+    NullPlanner,
+    SessionContract,
+    build_catalog_from_planner_result,
+    load_extension_from_env,
+    reset_feature_completion,
+    validate_evaluation_result,
+    validate_planner_result,
+    validate_session_contract,
 )
-from core.security import SecurityError, run_validated_script
+from .git_ops import RepositoryGitOps
+from .harness_types import (
+    HarnessStatus,
+    InitializationResult,
+    QA_RESULT_FAIL,
+    QA_RESULT_PASS,
+    QA_RESULT_SKIPPED,
+    QA_STAGE_AGENT_EXECUTION,
+    QA_STAGE_BASELINE_POST,
+    QA_STAGE_BASELINE_PRE,
+    QA_STAGE_EVALUATOR,
+    QA_STAGE_ORDER,
+    QA_STAGE_REPO_DIRTY_CHECK,
+    QA_STAGE_VERIFIER,
+    QAResult,
+    SessionOutcome,
+    format_qa_summary,
+)
+from .logger import setup_logger
+from .repo_artifacts import RepoArtifacts, build_feature_catalog, session_timestamp
+from .session_prompt import build_session_prompt, slugify_description
+from .verifier import (
+    VerificationReport,
+    build_init_commands,
+    detect_default_verification_commands,
+    format_process_summary,
+    run_baseline_smoke_test,
+    run_work_item_verification,
+)
 
 
-@dataclass
-class InitializationResult:
-    """Result of harness initialization."""
-
-    repo_path: Path
-    feature_count: int
-    commit_created: bool
-
-
-@dataclass
-class SessionOutcome:
-    """Outcome of a single coding session."""
-
-    session_id: str
-    feature_id: str | None
-    status: str
-    message: str
-    prompt_path: Path | None
-    smoke_test_passed: bool
-    commit_created: bool
-
-
-@dataclass
-class HarnessStatus:
-    """User-facing repository status summary."""
-
-    repo_path: Path
-    total_features: int
-    passed_features: int
-    remaining_features: int
-    next_feature: FeatureItem | None
-    recent_progress: str
-    recent_git_log: str
-    smoke_test_passed: bool | None
+HARNESS_TRACKED_FILES = (
+    "project_spec.md",
+    "feature_list.json",
+    "claude-progress.txt",
+    "init.sh",
+)
 
 
 class RepositoryHarness:
-    """Repository-scoped Anthropic-style harness."""
+    """Repository-scoped harness for multi-session software development."""
 
     def __init__(self, repo_path: Path):
         self.repo_path = Path(repo_path).resolve()
@@ -65,7 +71,39 @@ class RepositoryHarness:
         self.logger = setup_logger(
             "RepositoryHarness", self.artifacts.internal_dir / "logs"
         )
-        self.agent_command = os.getenv("AGENT_HARNESS_AGENT_COMMAND")
+        self.git = RepositoryGitOps(self.repo_path)
+        self.agent_runner = AgentCommandRunner(
+            self.repo_path, os.getenv("AGENT_HARNESS_AGENT_COMMAND")
+        )
+
+        loaded_planner = load_extension_from_env(
+            AGENT_HARNESS_PLANNER_ENV,
+            self.logger,
+            "planner",
+        )
+        self.planner = loaded_planner if loaded_planner is not None else NullPlanner()
+
+        self.default_contract_builder = DefaultContractBuilder()
+        loaded_contract_builder = load_extension_from_env(
+            AGENT_HARNESS_CONTRACT_BUILDER_ENV,
+            self.logger,
+            "contract builder",
+        )
+        self.contract_builder = (
+            loaded_contract_builder
+            if loaded_contract_builder is not None
+            else self.default_contract_builder
+        )
+
+        self.default_evaluator = NullEvaluator()
+        loaded_evaluator = load_extension_from_env(
+            AGENT_HARNESS_EVALUATOR_ENV,
+            self.logger,
+            "evaluator",
+        )
+        self.evaluator = (
+            loaded_evaluator if loaded_evaluator is not None else self.default_evaluator
+        )
 
     def initialize(self, goal_file: Path) -> InitializationResult:
         """Initialize the repository with harness artifacts."""
@@ -75,25 +113,27 @@ class RepositoryHarness:
 
         self.artifacts.ensure_repo()
         spec_text = goal_path.read_text(encoding="utf-8")
-        catalog = build_feature_catalog(spec_text)
+        verification_commands = detect_default_verification_commands(self.repo_path)
+        catalog = self._build_catalog(spec_text, verification_commands)
 
         self.artifacts.write_project_spec(spec_text)
         self.artifacts.save_feature_catalog(catalog)
-        self.artifacts.write_init_script(self._build_init_commands())
+        self.artifacts.write_init_script(build_init_commands(self.repo_path))
         self.artifacts.append_progress_entry(
             title="Harness initialized",
             summary=(
-                f"Created {catalog.counts()['total']} tracked features from "
+                f"Created {catalog.counts()['total']} tracked work items from "
                 f"{goal_path.name}."
             ),
             verification="Initializer artifacts were generated.",
-            risks="Feature list is heuristic and may need manual refinement.",
-            next_step=(
-                "Run the coding session harness to pick the next unfinished feature."
-            ),
+            risks="Initial work item decomposition is heuristic and may need refinement.",
+            next_step="Run the harness to pick the next unfinished work item.",
         )
 
-        commit_created = self._initialize_git_baseline()
+        commit_created = self.git.initialize_baseline(
+            HARNESS_TRACKED_FILES,
+            "Initialize agent harness scaffolding",
+        )
         return InitializationResult(
             repo_path=self.repo_path,
             feature_count=catalog.counts()["total"],
@@ -104,6 +144,7 @@ class RepositoryHarness:
         """Run one or more coding sessions."""
         self.artifacts.ensure_repo()
         self.artifacts.validate_required_files()
+        self.git.ensure_internal_excludes()
 
         outcomes: list[SessionOutcome] = []
         for _ in range(max_sessions):
@@ -116,136 +157,342 @@ class RepositoryHarness:
     def run_session(self) -> SessionOutcome:
         """Run a single coding session."""
         session_id = session_timestamp()
+        qa_results = self._empty_qa_results()
+
+        if self.git.repo_is_dirty():
+            self._set_qa_result(
+                qa_results,
+                QA_STAGE_REPO_DIRTY_CHECK,
+                QA_RESULT_FAIL,
+                "Repository has uncommitted changes before the session started.",
+            )
+            outcome = SessionOutcome(
+                session_id=session_id,
+                feature_id=None,
+                status="blocked",
+                message=(
+                    "Repository has uncommitted changes before the session started. "
+                    "Commit, stash, or discard them before running the harness."
+                ),
+                prompt_path=None,
+                smoke_test_passed=None,
+                commit_created=False,
+                verification_passed=None,
+                evaluator_result=None,
+                qa_passed=False,
+                qa_failure_stage=QA_STAGE_REPO_DIRTY_CHECK,
+                qa_results=self._ordered_qa_results(qa_results),
+                failure_reason="repo_dirty",
+            )
+            return self._record_outcome(
+                outcome,
+                title="Session blocked",
+                verification="Session blocked before baseline or prompt generation.",
+                risks="The repository state is not clean enough for harness-managed work.",
+                next_step="Commit, stash, or discard the existing changes before rerunning.",
+            )
+
+        self._set_qa_result(
+            qa_results,
+            QA_STAGE_REPO_DIRTY_CHECK,
+            QA_RESULT_PASS,
+            "Repository worktree was clean at session start.",
+        )
+
         catalog = self.artifacts.load_feature_catalog()
         next_feature = catalog.next_pending_feature()
 
-        baseline_result = self._run_smoke_test()
+        baseline_result = run_baseline_smoke_test(
+            self.artifacts.init_script_path, self.repo_path
+        )
         baseline_ok = baseline_result.returncode == 0
+        self._set_qa_result(
+            qa_results,
+            QA_STAGE_BASELINE_PRE,
+            QA_RESULT_PASS if baseline_ok else QA_RESULT_FAIL,
+            format_process_summary(baseline_result),
+        )
 
         if not baseline_ok:
-            self.artifacts.append_progress_entry(
-                title="Baseline blocked",
-                session_id=session_id,
-                summary="Smoke test failed before new work began.",
-                verification=self._format_process_summary(baseline_result),
-                risks="Repository baseline is broken; new feature work was skipped.",
-                next_step="Repair the baseline and rerun the session harness.",
-            )
-            commit_created = self._commit_if_dirty(
-                "agent-harness: record blocked baseline session"
-            )
-            return SessionOutcome(
+            outcome = SessionOutcome(
                 session_id=session_id,
                 feature_id=None,
                 status="blocked",
                 message="Baseline smoke test failed.",
                 prompt_path=None,
                 smoke_test_passed=False,
-                commit_created=commit_created,
+                commit_created=False,
+                verification_passed=False,
+                evaluator_result=None,
+                qa_passed=False,
+                qa_failure_stage=QA_STAGE_BASELINE_PRE,
+                qa_results=self._ordered_qa_results(qa_results),
+                failure_reason="baseline_failed",
+            )
+            return self._record_outcome(
+                outcome,
+                title="Baseline blocked",
+                verification=format_process_summary(baseline_result),
+                risks="Repository baseline is broken; new work was skipped.",
+                next_step="Repair the baseline and rerun the harness.",
+                commit_message="agent-harness: record blocked baseline session",
             )
 
         if next_feature is None:
-            self.artifacts.append_progress_entry(
-                title="All tracked features passing",
-                session_id=session_id,
-                summary="No unfinished feature remains in feature_list.json.",
-                verification="Smoke test passed.",
-                risks="Manual review may still decide to add more features.",
-                next_step="Review the feature list and expand it if the product scope changed.",
-            )
-            commit_created = self._commit_if_dirty(
-                "agent-harness: confirm all tracked features passing"
-            )
-            return SessionOutcome(
+            outcome = SessionOutcome(
                 session_id=session_id,
                 feature_id=None,
                 status="complete",
-                message="No unfinished feature remains.",
+                message="No unfinished work item remains.",
                 prompt_path=None,
                 smoke_test_passed=True,
-                commit_created=commit_created,
+                commit_created=False,
+                verification_passed=True,
+                evaluator_result=None,
+                qa_passed=True,
+                qa_failure_stage=None,
+                qa_results=self._ordered_qa_results(qa_results),
+                failure_reason=None,
+            )
+            return self._record_outcome(
+                outcome,
+                title="All tracked work items completed",
+                verification="Baseline smoke test passed.",
+                risks="Manual review may still add more work items.",
+                next_step="Review the work item list if the product scope changed.",
+                commit_message="agent-harness: confirm all tracked work items completed",
             )
 
+        contract = self._build_contract(next_feature)
         prompt_path = self.artifacts.write_session_prompt(
             session_id,
-            self._build_session_prompt(session_id, next_feature),
+            build_session_prompt(
+                session_id=session_id,
+                repo_path=self.repo_path,
+                artifacts=self.artifacts,
+                feature=next_feature,
+                recent_progress=self.artifacts.read_recent_progress(),
+                recent_git_log=self.git.git_log(limit=10),
+                contract=contract,
+            ),
         )
 
-        agent_executed = False
-        agent_error: Optional[str] = None
-        if self.agent_command:
+        agent_configured = self.agent_runner.is_configured()
+        agent_error: str | None = None
+        if agent_configured:
             try:
-                self._run_agent_command(prompt_path, next_feature)
-                agent_executed = True
+                self.agent_runner.run(prompt_path, next_feature)
+                self._set_qa_result(
+                    qa_results,
+                    QA_STAGE_AGENT_EXECUTION,
+                    QA_RESULT_PASS,
+                    "External agent command completed successfully.",
+                )
             except subprocess.CalledProcessError as exc:
-                agent_error = self._format_process_summary(exc)
+                agent_error = format_process_summary(exc)
+                self._set_qa_result(
+                    qa_results,
+                    QA_STAGE_AGENT_EXECUTION,
+                    QA_RESULT_FAIL,
+                    agent_error,
+                )
             except ValueError as exc:
                 agent_error = str(exc)
+                self._set_qa_result(
+                    qa_results,
+                    QA_STAGE_AGENT_EXECUTION,
+                    QA_RESULT_FAIL,
+                    agent_error,
+                )
         else:
             agent_error = (
                 "AGENT_HARNESS_AGENT_COMMAND is not configured; only the session prompt "
                 "was generated."
             )
+            self._set_qa_result(
+                qa_results,
+                QA_STAGE_AGENT_EXECUTION,
+                QA_RESULT_SKIPPED,
+                agent_error,
+            )
 
-        verification_result = self._run_smoke_test()
-        verification_ok = verification_result.returncode == 0
+        post_smoke_result = run_baseline_smoke_test(
+            self.artifacts.init_script_path, self.repo_path
+        )
+        smoke_ok = post_smoke_result.returncode == 0
+        self._set_qa_result(
+            qa_results,
+            QA_STAGE_BASELINE_POST,
+            QA_RESULT_PASS if smoke_ok else QA_RESULT_FAIL,
+            format_process_summary(post_smoke_result),
+        )
+
         catalog = self.artifacts.load_feature_catalog()
         current_feature = catalog.get_feature(next_feature.id) or next_feature
-        feature_passed = current_feature.passes
+        if smoke_ok:
+            verification_report = run_work_item_verification(
+                current_feature.verification_commands,
+                self.repo_path,
+            )
+            self._set_qa_result(
+                qa_results,
+                QA_STAGE_VERIFIER,
+                QA_RESULT_PASS if verification_report.passed else QA_RESULT_FAIL,
+                verification_report.summary(),
+            )
+        else:
+            verification_report = VerificationReport(
+                command_summaries=[
+                    "Work-item verification skipped because the repository smoke test failed."
+                ],
+                passed=False,
+            )
+            self._set_qa_result(
+                qa_results,
+                QA_STAGE_VERIFIER,
+                QA_RESULT_SKIPPED,
+                verification_report.summary(),
+            )
 
-        if agent_executed and verification_ok and feature_passed:
-            status = "completed"
-            message = f"Feature {current_feature.id} passed verification."
-            risks = "None recorded."
-            next_step = "Pick the next unfinished feature in the next session."
-        elif verification_ok and not agent_executed:
+        verification_ok = smoke_ok and verification_report.passed
+        evaluation_result: EvaluationResult | None = None
+        if agent_configured and not agent_error and verification_ok:
+            evaluation_result = self._evaluate_feature(
+                current_feature,
+                contract,
+                verification_report,
+            )
+            self._set_qa_result(
+                qa_results,
+                QA_STAGE_EVALUATOR,
+                evaluation_result.qa_result(),
+                evaluation_result.summary,
+            )
+            if evaluation_result.result != "pass" and current_feature.passes:
+                reset_feature_completion(current_feature)
+        else:
+            self._set_qa_result(
+                qa_results,
+                QA_STAGE_EVALUATOR,
+                QA_RESULT_SKIPPED,
+                "Evaluator skipped because execution or verification did not complete.",
+            )
+
+        self.artifacts.save_feature_catalog(catalog)
+
+        qa_results_list = self._ordered_qa_results(qa_results)
+        qa_failure_stage = self._first_failed_stage(qa_results_list)
+        qa_passed = (
+            agent_configured
+            and agent_error is None
+            and verification_ok
+            and evaluation_result is not None
+            and evaluation_result.result == "pass"
+        )
+        evaluator_result = evaluation_result.result if evaluation_result else None
+
+        if not agent_configured:
             status = "pending_agent"
             message = "Session prompt generated but no agent command was executed."
             risks = "No implementation occurred during this session."
-            next_step = (
-                "Configure AGENT_HARNESS_AGENT_COMMAND and rerun the harness."
-            )
-        else:
-            status = "needs_attention"
+            next_step = "Configure AGENT_HARNESS_AGENT_COMMAND and rerun the harness."
+            failure_reason = "agent_not_configured"
+        elif agent_error:
+            status = "agent_failed"
             message = (
-                f"Feature {current_feature.id} did not reach a verified passing state."
+                f"Agent command failed while executing work item {current_feature.id}."
             )
-            risks = "The selected feature is still failing or the repo baseline regressed."
+            risks = "The repository may contain partial work that needs inspection."
+            next_step = "Review the prompt, logs, and repository diff before rerunning."
+            failure_reason = "agent_failed"
+        elif not smoke_ok:
+            status = "verification_failed"
+            message = "Repository smoke test failed after the session."
+            risks = "The selected work item regressed the repository baseline."
+            next_step = "Fix the baseline regression before rerunning the harness."
+            failure_reason = "baseline_regressed"
+        elif not verification_report.passed:
+            status = "verification_failed"
+            message = (
+                f"Work item {current_feature.id} failed its configured verification commands."
+            )
+            risks = "The work item is implemented inconsistently with its acceptance checks."
+            next_step = "Inspect the verifier output, fix the work item, and rerun."
+            failure_reason = "work_item_verification_failed"
+        elif evaluation_result and evaluation_result.result == "fail":
+            status = "evaluation_failed"
+            message = (
+                f"Evaluator rejected work item {current_feature.id} after verification."
+            )
+            risks = "Verified output still failed the independent completion check."
+            next_step = "Inspect the evaluator note, adjust the work item, and rerun."
+            failure_reason = "evaluator_failed"
+        elif evaluation_result and evaluation_result.result == "needs_review":
+            status = "needs_review"
+            message = (
+                f"Evaluator marked work item {current_feature.id} as needing review."
+            )
+            risks = "Automated checks passed but completion still needs manual judgment."
+            next_step = "Review the evaluator note before accepting the work item."
+            failure_reason = "evaluator_needs_review"
+        elif not current_feature.passes:
+            status = "incomplete"
+            message = (
+                f"Work item {current_feature.id} passed verification but was not marked completed."
+            )
+            risks = "The repository state and work item status are out of sync."
             next_step = (
-                "Inspect the session prompt, progress notes, and smoke test output "
-                "before rerunning."
+                "Update feature_list.json so the work item status reflects the verified result."
             )
+            failure_reason = "work_item_status_incomplete"
+        else:
+            status = "completed"
+            message = f"Work item {current_feature.id} passed verification."
+            risks = "None recorded."
+            next_step = "Pick the next unfinished work item in the next session."
+            failure_reason = None
 
-        verification_summary = self._format_process_summary(verification_result)
+        verification_sections = [
+            "Baseline smoke before session: " + format_process_summary(baseline_result),
+            "Baseline smoke after session: " + format_process_summary(post_smoke_result),
+            "Work-item verification:",
+            verification_report.summary(),
+        ]
         if agent_error:
-            verification_summary = (
-                f"{verification_summary}\nAgent execution note: {agent_error}"
+            verification_sections.append("Agent execution note: " + agent_error)
+        if evaluation_result:
+            verification_sections.append(
+                "Evaluator note: "
+                f"{evaluation_result.result} - {evaluation_result.summary}"
             )
+        verification_summary = "\n".join(verification_sections)
 
-        self.artifacts.append_progress_entry(
-            title=f"Session {status}",
-            session_id=session_id,
-            feature_id=current_feature.id,
-            summary=message,
-            verification=verification_summary,
-            risks=risks,
-            next_step=next_step,
-        )
-
-        commit_message = (
-            f"agent-harness: {current_feature.id} "
-            f"{self._slugify_description(current_feature.description)}"
-        )
-        commit_created = self._commit_if_dirty(commit_message)
-
-        return SessionOutcome(
+        outcome = SessionOutcome(
             session_id=session_id,
             feature_id=current_feature.id,
             status=status,
             message=message,
             prompt_path=prompt_path,
-            smoke_test_passed=verification_ok,
-            commit_created=commit_created,
+            smoke_test_passed=smoke_ok,
+            commit_created=False,
+            verification_passed=verification_ok,
+            evaluator_result=evaluator_result,
+            qa_passed=qa_passed,
+            qa_failure_stage=qa_failure_stage,
+            qa_results=qa_results_list,
+            failure_reason=failure_reason,
+        )
+        commit_message = (
+            f"agent-harness: {current_feature.id} "
+            f"{slugify_description(current_feature.title)}"
+        )
+        return self._record_outcome(
+            outcome,
+            title=f"Session {status}",
+            verification=verification_summary,
+            risks=risks,
+            next_step=next_step,
+            commit_message=commit_message,
         )
 
     def status(self) -> HarnessStatus:
@@ -254,7 +501,10 @@ class RepositoryHarness:
         self.artifacts.validate_required_files()
         catalog = self.artifacts.load_feature_catalog()
         counts = catalog.counts()
-        smoke_result = self._run_smoke_test()
+        smoke_result = run_baseline_smoke_test(
+            self.artifacts.init_script_path, self.repo_path
+        )
+        latest_outcome = self._load_latest_outcome()
         return HarnessStatus(
             repo_path=self.repo_path,
             total_features=counts["total"],
@@ -262,190 +512,164 @@ class RepositoryHarness:
             remaining_features=counts["remaining"],
             next_feature=catalog.next_pending_feature(),
             recent_progress=self.artifacts.read_recent_progress(),
-            recent_git_log=self._git_log(limit=5),
+            recent_git_log=self.git.git_log(limit=5),
             smoke_test_passed=smoke_result.returncode == 0,
+            last_session_id=latest_outcome.session_id if latest_outcome else None,
+            last_session_status=latest_outcome.status if latest_outcome else None,
+            last_session_feature_id=latest_outcome.feature_id if latest_outcome else None,
+            last_qa_passed=latest_outcome.qa_passed if latest_outcome else None,
+            last_qa_failure_stage=(
+                latest_outcome.qa_failure_stage if latest_outcome else None
+            ),
+            last_qa_summary=(
+                format_qa_summary(
+                    latest_outcome.qa_results or [],
+                    latest_outcome.qa_passed,
+                    latest_outcome.qa_failure_stage,
+                )
+                if latest_outcome
+                else None
+            ),
         )
 
-    def _build_init_commands(self) -> list[str]:
-        """Create a deterministic init script for the target repo."""
-        commands = ["pwd", "git status --short"]
+    def _build_catalog(
+        self,
+        spec_text: str,
+        verification_commands: list[str],
+    ):
+        """Build a feature catalog with planner fallback."""
+        try:
+            planner_result = self.planner.plan(
+                self.repo_path,
+                spec_text,
+                list(verification_commands),
+            )
+            if planner_result is not None:
+                validate_planner_result(planner_result)
+                return build_catalog_from_planner_result(planner_result)
+        except Exception as exc:
+            self.logger.warning("Planner failed; falling back to heuristic catalog: %s", exc)
 
-        makefile_path = self.repo_path / "Makefile"
-        if makefile_path.exists():
-            makefile_text = makefile_path.read_text(encoding="utf-8")
-            if "\nsmoke:" in f"\n{makefile_text}":
-                commands.append("make smoke")
-                return commands
-
-        if (self.repo_path / "tests").exists():
-            commands.append("python3 -m unittest discover -s tests")
-            return commands
-
-        if (self.repo_path / "package.json").exists():
-            commands.append("npm test")
-            return commands
-
-        commands.append("echo No automated smoke test detected - baseline inspection only.")
-        return commands
-
-    def _build_session_prompt(self, session_id: str, feature: FeatureItem) -> str:
-        """Build the session prompt used by an external coding agent."""
-        recent_progress = self.artifacts.read_recent_progress()
-        git_log = self._git_log(limit=10)
-
-        return f"""
-# Coding Session {session_id}
-
-You are continuing work on a repository from a fresh context window.
-
-## Repo
-- Working directory: {self.repo_path}
-- Project spec: {self.artifacts.project_spec_path}
-- Feature list: {self.artifacts.feature_list_path}
-- Progress notes: {self.artifacts.progress_path}
-- Init script: {self.artifacts.init_script_path}
-
-## Bearings
-1. Run `pwd`.
-2. Read `claude-progress.txt`, `feature_list.json`, and the recent git log.
-3. Read and run `init.sh` before starting new work.
-4. If the smoke test fails, repair the baseline first and do not start new feature work.
-
-## Selected Feature
-- ID: {feature.id}
-- Priority: {feature.priority}
-- Description: {feature.description}
-
-### Verification Steps
-{os.linesep.join(f"- {step}" for step in feature.steps)}
-
-## Hard Rules
-1. Work on this feature only, except for prerequisite bug fixes exposed by verification.
-2. Do not mark `passes` to `true` until verification succeeds.
-3. Update `claude-progress.txt` with what changed, how you verified it, remaining risks, and the next step.
-4. Leave the repository in a clean state suitable for the next session.
-5. Create a descriptive git commit before finishing.
-
-## Recent Progress
-{recent_progress or "(no prior progress notes)"}
-
-## Recent Git Log
-{git_log or "(no git history yet)"}
-""".strip()
-
-    def _run_smoke_test(self) -> subprocess.CompletedProcess:
-        """Run the repository init/smoke script."""
-        return run_validated_script(self.artifacts.init_script_path, self.repo_path)
-
-    def _run_agent_command(self, prompt_path: Path, feature: FeatureItem) -> None:
-        """Invoke the configured external coding agent."""
-        if not self.agent_command:
-            raise ValueError("AGENT_HARNESS_AGENT_COMMAND is not configured.")
-
-        formatted = self.agent_command.format(
-            repo_path=str(self.repo_path),
-            prompt_path=str(prompt_path),
-            feature_id=feature.id,
-            feature_description=feature.description,
-        )
-        args = shlex.split(formatted)
-        if not args:
-            raise ValueError("AGENT_HARNESS_AGENT_COMMAND resolved to an empty command.")
-
-        subprocess.run(
-            args,
-            cwd=self.repo_path,
-            check=True,
-            env={**os.environ, "PYTHONPYCACHEPREFIX": "/tmp/agent_harness_pyc"},
+        return build_feature_catalog(
+            spec_text,
+            default_verification_commands=verification_commands,
         )
 
-    def _initialize_git_baseline(self) -> bool:
-        """Ensure the target repo has a git baseline commit for the harness artifacts."""
-        if not (self.repo_path / ".git").exists():
-            self._git(["init"])
+    def _build_contract(self, feature) -> SessionContract | None:
+        """Build a session contract with fallback to the default builder."""
+        try:
+            contract = self.contract_builder.build(self.repo_path, feature)
+            if contract is not None:
+                validate_session_contract(contract)
+                return contract
+        except Exception as exc:
+            self.logger.warning("Contract builder failed: %s", exc)
 
-        self._ensure_git_identity()
-        self._git(["add", "project_spec.md", "feature_list.json", "claude-progress.txt", "init.sh"])
+        if self.contract_builder is self.default_contract_builder:
+            return None
 
-        if not self._repo_is_dirty():
-            return False
+        try:
+            contract = self.default_contract_builder.build(self.repo_path, feature)
+            validate_session_contract(contract)
+            return contract
+        except Exception as exc:
+            self.logger.warning("Default contract builder failed: %s", exc)
+            return None
 
-        self._git(["commit", "-m", "Initialize agent harness scaffolding"])
-        return True
+    def _evaluate_feature(
+        self,
+        feature,
+        contract: SessionContract | None,
+        verification_report: VerificationReport,
+    ) -> EvaluationResult:
+        """Evaluate a verified feature with fallback to the default evaluator."""
+        try:
+            result = self.evaluator.evaluate(
+                self.repo_path,
+                feature,
+                contract,
+                verification_report,
+            )
+            validate_evaluation_result(result)
+            return result
+        except Exception as exc:
+            self.logger.warning("Evaluator failed: %s", exc)
 
-    def _ensure_git_identity(self) -> None:
-        """Set a local git identity if the repository does not have one yet."""
-        name = self._git_optional(["config", "user.name"])
-        email = self._git_optional(["config", "user.email"])
-        if not name:
-            self._git(["config", "user.name", "Agent Harness"])
-        if not email:
-            self._git(["config", "user.email", "agent-harness@example.invalid"])
-
-    def _commit_if_dirty(self, message: str) -> bool:
-        """Commit repository changes if there are any."""
-        if not self._repo_is_dirty():
-            return False
-        self._ensure_git_identity()
-        self._git(["add", "-A"])
-        if not self._repo_is_dirty():
-            return False
-        self._git(["commit", "-m", message])
-        return True
-
-    def _repo_is_dirty(self) -> bool:
-        """Return True when the git worktree has staged or unstaged changes."""
-        status = self._git_optional(["status", "--short"])
-        return bool(status.strip())
-
-    def _git_log(self, limit: int) -> str:
-        """Return recent git log output."""
-        return self._git_optional(["log", "--oneline", f"-{limit}"])
-
-    def _git(self, args: list[str]) -> str:
-        """Run a git command in the target repository."""
-        process = subprocess.run(
-            ["git", *args],
-            cwd=self.repo_path,
-            check=True,
-            capture_output=True,
-            text=True,
-            env={**os.environ, "PYTHONPYCACHEPREFIX": "/tmp/agent_harness_pyc"},
+        result = self.default_evaluator.evaluate(
+            self.repo_path,
+            feature,
+            contract,
+            verification_report,
         )
-        return process.stdout.strip()
+        validate_evaluation_result(result)
+        return result
 
-    def _git_optional(self, args: list[str]) -> str:
-        """Run a git command and return empty string on failure."""
-        process = subprocess.run(
-            ["git", *args],
-            cwd=self.repo_path,
-            check=False,
-            capture_output=True,
-            text=True,
-            env={**os.environ, "PYTHONPYCACHEPREFIX": "/tmp/agent_harness_pyc"},
+    def _record_outcome(
+        self,
+        outcome: SessionOutcome,
+        *,
+        title: str,
+        verification: str,
+        risks: str,
+        next_step: str,
+        commit_message: str | None = None,
+    ) -> SessionOutcome:
+        """Append progress, optionally commit, and persist the structured outcome."""
+        qa_summary = format_qa_summary(
+            outcome.qa_results or [],
+            outcome.qa_passed,
+            outcome.qa_failure_stage,
         )
-        if process.returncode != 0:
-            return ""
-        return process.stdout.strip()
+        self.artifacts.append_progress_entry(
+            title=title,
+            session_id=outcome.session_id,
+            feature_id=outcome.feature_id,
+            summary=outcome.message,
+            qa_summary=qa_summary,
+            verification=verification,
+            risks=risks,
+            next_step=next_step,
+        )
+        if commit_message:
+            outcome.commit_created = self.git.commit_if_dirty(commit_message)
+        self.artifacts.write_session_outcome_data(outcome.session_id, outcome.to_dict())
+        return outcome
 
-    @staticmethod
-    def _format_process_summary(process: subprocess.CompletedProcess | subprocess.CalledProcessError) -> str:
-        """Build a short stdout/stderr summary."""
-        stdout = getattr(process, "stdout", "") or ""
-        stderr = getattr(process, "stderr", "") or ""
-        stdout_tail = stdout.strip().splitlines()[-5:]
-        stderr_tail = stderr.strip().splitlines()[-5:]
-        parts = [f"returncode={process.returncode}"]
-        if stdout_tail:
-            parts.append("stdout=" + " | ".join(stdout_tail))
-        if stderr_tail:
-            parts.append("stderr=" + " | ".join(stderr_tail))
-        return "; ".join(parts)
+    def _load_latest_outcome(self) -> SessionOutcome | None:
+        """Load the latest persisted session outcome."""
+        data = self.artifacts.load_latest_session_outcome_data()
+        if not data:
+            return None
+        try:
+            return SessionOutcome.from_dict(data)
+        except Exception as exc:
+            self.logger.warning("Failed to parse latest session outcome: %s", exc)
+            return None
 
-    @staticmethod
-    def _slugify_description(description: str, max_words: int = 8) -> str:
-        """Generate a short commit suffix from a feature description."""
-        words = description.strip().split()
-        if not words:
-            return "session-update"
-        return " ".join(words[:max_words])
+    def _empty_qa_results(self) -> dict[str, QAResult]:
+        """Return the default QA stage map for a session."""
+        return {
+            stage: QAResult(stage=stage, result=QA_RESULT_SKIPPED, summary="Not run.")
+            for stage in QA_STAGE_ORDER
+        }
+
+    def _ordered_qa_results(self, qa_results: dict[str, QAResult]) -> list[QAResult]:
+        """Render QA results in the canonical stage order."""
+        return [qa_results[stage] for stage in QA_STAGE_ORDER]
+
+    def _set_qa_result(
+        self,
+        qa_results: dict[str, QAResult],
+        stage: str,
+        result: str,
+        summary: str,
+    ) -> None:
+        """Update one QA stage entry."""
+        qa_results[stage] = QAResult(stage=stage, result=result, summary=summary)
+
+    def _first_failed_stage(self, qa_results: list[QAResult]) -> str | None:
+        """Return the first failed QA stage, if any."""
+        for result in qa_results:
+            if result.result == QA_RESULT_FAIL:
+                return result.stage
+        return None

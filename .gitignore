@@ -16,6 +16,7 @@ htmlcov/
 *~
 state/logs/
 state/checkpoints/
+state/queue.json
 session_prompts/
 logs/
 checkpoints/

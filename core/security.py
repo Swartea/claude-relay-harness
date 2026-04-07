@@ -59,9 +59,23 @@ def ensure_within_repo(path: Path, repo_path: Path) -> Path:
     return resolved_path
 
 
+def _looks_like_path_token(token: str, repo_path: Path) -> bool:
+    """Return True when a command token should be treated as a path."""
+    if token.startswith("/"):
+        return True
+    if token in {".", ".."}:
+        return True
+    if token.startswith("./") or token.startswith("../"):
+        return True
+    if "/" in token:
+        return True
+    return (Path(repo_path) / token).exists()
+
+
 def validate_command(command: str, repo_path: Path) -> list[str]:
     """Validate a simple shell command."""
     stripped = command.strip()
+    repo_root = Path(repo_path)
     if not stripped:
         raise SecurityError("Empty commands are not allowed.")
 
@@ -86,8 +100,12 @@ def validate_command(command: str, repo_path: Path) -> list[str]:
             )
 
     for token in tokens[1:]:
+        if token.startswith("-") or not _looks_like_path_token(token, repo_root):
+            continue
         if token.startswith("/"):
-            ensure_within_repo(Path(token), Path(repo_path))
+            ensure_within_repo(Path(token), repo_root)
+            continue
+        ensure_within_repo(repo_root / token, repo_root)
 
     return tokens
 
@@ -100,6 +118,18 @@ def validate_script(script_path: Path, repo_path: Path) -> None:
         if not line or line.startswith("#") or line.startswith("set "):
             continue
         validate_command(line, repo_path)
+
+
+def run_validated_command(command: str, repo_path: Path) -> subprocess.CompletedProcess:
+    """Validate and run a single allowlisted command within the repository."""
+    tokens = validate_command(command, repo_path)
+    return subprocess.run(
+        tokens,
+        cwd=Path(repo_path).resolve(),
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPYCACHEPREFIX": "/tmp/agent_harness_pyc"},
+    )
 
 
 def run_validated_script(script_path: Path, repo_path: Path) -> subprocess.CompletedProcess:

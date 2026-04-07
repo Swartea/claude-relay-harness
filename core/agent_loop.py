@@ -14,9 +14,9 @@ import time
 import traceback
 from typing import Optional
 
-from core.checkpoint import AgentState, CheckpointManager
-from core.config import HarnessConfig
-from core.logger import setup_logger
+from .checkpoint import AgentState, CheckpointManager
+from .config import HarnessConfig
+from .logger import setup_logger
 from tasks.task import Task, TaskResult, TaskStatus
 from tasks.task_queue import TaskQueue
 
