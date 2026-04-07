@@ -180,69 +180,57 @@ export AGENT_HARNESS_AGENT_COMMAND='your-agent-cli --repo {repo_path} --prompt {
 
 ## 一轮 `run` 到底做了什么
 
-你可以把它理解成固定流水线：
+如果你想先快速理解这个工具，最重要的不是某一步失败后跳到哪里，而是它的**重复工作方式**：
+
+- `init` 只做一次
+- `run` 可以反复执行很多轮
+- 每一轮只推进一个任务
+- 跑完一轮后，再看状态，再开下一轮
+
+先看整体闭环：
+
+```mermaid
+flowchart LR
+    A["写目标说明<br/>goal.md"] --> B["init<br/>生成工件和初始任务"]
+    B --> C["run 一轮 session<br/>只推进 1 个任务"]
+    C --> D["看结果<br/>status / progress / git diff"]
+    D --> E{"任务都完成了吗？"}
+    E -- "没有" --> C
+    E -- "完成了" --> F["结束"]
+```
+
+再把单轮 `run` 展开来看，它内部是这条固定流水线：
 
 1. 先确认仓库是不是干净的
 2. 跑 `init.sh`
-3. 如果基础检查没过，先停下来
-4. 从 `feature_list.json` 里挑一个还没完成的任务
-5. 生成本轮 session prompt
-6. 调用外部 agent，或者只生成 prompt
-7. 再跑一遍基础检查
-8. 再跑这个任务自己的验证命令
-9. evaluator 决定这轮能不能算完成
-10. 写进度、写 outcome、做 git 提交
+3. 从 `feature_list.json` 里挑一个还没完成的任务
+4. 生成本轮 session prompt 和 contract
+5. 调用外部 agent，或者只生成 prompt
+6. 再跑一遍 `init.sh`
+7. 再跑这个任务自己的验证命令
+8. evaluator 决定这轮能不能算完成
+9. 写进度、写 outcome、做 git 提交
 
 流程图如下：
 
 ```mermaid
-flowchart TD
-    Start["run 开始"] --> Clean{"仓库是干净的吗？"}
-    Clean -- "否" --> Dirty["blocked\nrepo_dirty"]
-
-    Clean -- "是" --> Pre["运行 init.sh\nbaseline pre"]
-    Pre --> PreOk{"通过吗？"}
-    PreOk -- "否" --> BaselinePreFail["blocked\nbaseline_failed"]
-
-    PreOk -- "是" --> Pick["选择一个未完成任务"]
-    Pick --> HasItem{"还有任务吗？"}
-    HasItem -- "否" --> NoWork["complete\n没有剩余任务"]
-
-    HasItem -- "是" --> Context["生成 contract + prompt"]
-    Context --> Agent{"配置了外部 agent 吗？"}
-    Agent -- "否" --> PromptOnly["pending_agent\n只生成 prompt"]
-    Agent -- "是" --> Exec["调用外部 agent"]
-    Exec --> AgentOk{"执行成功吗？"}
-    AgentOk -- "否" --> AgentFail["agent_failed"]
-    AgentOk -- "是" --> Post
-
-    PromptOnly --> Post["再次运行 init.sh\nbaseline post"]
-    AgentFail --> Post
-    Post --> PostOk{"通过吗？"}
-    PostOk -- "否" --> BaselinePostFail["verification_failed\nbaseline_regressed"]
-
-    PostOk -- "是" --> Verify["运行 work-item verifier"]
-    Verify --> VerifyOk{"通过吗？"}
-    VerifyOk -- "否" --> VerifierFail["verification_failed\nwork_item_verification_failed"]
-
-    VerifyOk -- "是" --> Evaluate["运行 evaluator"]
-    Evaluate --> EvalResult{"结果是什么？"}
-    EvalResult -- "fail" --> EvalFail["evaluation_failed"]
-    EvalResult -- "needs_review" --> NeedsReview["needs_review"]
-    EvalResult -- "pass" --> CompletedFlag{"任务已标记 completed 吗？"}
-    CompletedFlag -- "否" --> Incomplete["incomplete\nwork_item_status_incomplete"]
-    CompletedFlag -- "是" --> Completed["completed"]
-
-    classDef good fill:#143d2b,stroke:#2e8b57,color:#f3fff7;
-    classDef bad fill:#4a1f24,stroke:#c45b66,color:#fff7f8;
-    classDef neutral fill:#2b3340,stroke:#8093ad,color:#f7fbff;
-
-    class Completed,NoWork good;
-    class Dirty,BaselinePreFail,AgentFail,BaselinePostFail,VerifierFail,EvalFail bad;
-    class PromptOnly,NeedsReview,Incomplete neutral;
+flowchart LR
+    A["检查仓库是否干净"] --> B["运行 baseline pre<br/>init.sh"]
+    B --> C["选择 1 个未完成任务"]
+    C --> D["生成 prompt / contract"]
+    D --> E["调用 agent<br/>或只生成 prompt"]
+    E --> F["运行 baseline post<br/>再次跑 init.sh"]
+    F --> G["运行 verifier"]
+    G --> H["运行 evaluator"]
+    H --> I["写 progress / outcome / git commit"]
 ```
 
-不管最后是哪种结果，harness 都会把本轮结果写进 `claude-progress.txt` 和 `.agent_harness/session_outcomes/`；如果仓库里有改动，还会顺手做一次 git commit。
+如果中途某一步失败了：
+
+- 本轮不会算完成
+- harness 会把失败原因写进 `claude-progress.txt`
+- 也会把结构化结果写进 `.agent_harness/session_outcomes/`
+- 然后你修完问题，再跑下一轮 `run`
 
 ## 什么情况下它会判定“没完成”
 
