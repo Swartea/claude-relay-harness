@@ -22,8 +22,8 @@
 - 它不是“自动写完所有代码的魔法工具”
 - 它更像“帮你管流程、管检查、管记录、管提交”的外壳
 
-开发者视角的结构说明见 [ARCHITECTURE.md](/Users/swarteachou/Desktop/wuxian/agent_harness/ARCHITECTURE.md)。
-历史试用说明见 [TRIAL_GUIDE.md](/Users/swarteachou/Desktop/wuxian/agent_harness/TRIAL_GUIDE.md)。
+开发者视角的结构说明见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+历史试用说明见 [TRIAL_GUIDE.md](TRIAL_GUIDE.md)。
 
 ## 先说人话：它能帮你做什么
 
@@ -59,7 +59,7 @@
 先进入项目目录：
 
 ```bash
-cd /Users/swarteachou/Desktop/wuxian/agent_harness
+cd /path/to/agent_harness
 ```
 
 先看帮助：
@@ -230,7 +230,8 @@ flowchart LR
 - 本轮不会算完成
 - harness 会把失败原因写进 `claude-progress.txt`
 - 也会把结构化结果写进 `.agent_harness/session_outcomes/`
-- 然后你修完问题，再跑下一轮 `run`
+- 如果你已经配置了外部 agent，可以直接再跑下一轮 `run`，让它继续尝试修复
+- 如果你没有配置外部 agent，它不会自己改代码，你需要手动修，或者把 prompt 交给外部 agent
 
 ## 什么情况下它会判定“没完成”
 

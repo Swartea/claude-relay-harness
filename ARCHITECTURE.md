@@ -1,7 +1,7 @@
 # Architecture
 
 文档定位：开发者架构说明。
-当前建议：这是理解模块职责和扩展点的主文档；日常使用入口仍以 [README.md](/Users/swarteachou/Desktop/wuxian/agent_harness/README.md) 为准。
+当前建议：这是理解模块职责和扩展点的主文档；日常使用入口仍以 [README.md](README.md) 为准。
 版本阶段：单仓库软件开发闭环 harness，兼容 Anthropic 第一代 long-running harness 工件模型，并为下一阶段 planner / evaluator 预留接口。
 
 ## 主链路
@@ -20,23 +20,23 @@
 
 ## 模块职责
 
-- [main.py](/Users/swarteachou/Desktop/wuxian/agent_harness/main.py)
+- [main.py](main.py)
   - 顶层脚本包装器，只负责把命令转发到打包后的 CLI
-- [core/cli.py](/Users/swarteachou/Desktop/wuxian/agent_harness/core/cli.py)
+- [core/cli.py](core/cli.py)
   - CLI 参数解析和输出渲染
-- [core/repo_harness.py](/Users/swarteachou/Desktop/wuxian/agent_harness/core/repo_harness.py)
+- [core/repo_harness.py](core/repo_harness.py)
   - 主编排层，只负责 session 流程控制
-- [core/repo_artifacts.py](/Users/swarteachou/Desktop/wuxian/agent_harness/core/repo_artifacts.py)
+- [core/repo_artifacts.py](core/repo_artifacts.py)
   - 仓库内工件和工作单元持久化
-- [core/verifier.py](/Users/swarteachou/Desktop/wuxian/agent_harness/core/verifier.py)
+- [core/verifier.py](core/verifier.py)
   - baseline 脚本生成、baseline 运行、工作单元 verifier 运行
-- [core/git_ops.py](/Users/swarteachou/Desktop/wuxian/agent_harness/core/git_ops.py)
+- [core/git_ops.py](core/git_ops.py)
   - git identity、exclude、dirty check、commit、git log
-- [core/agent_command.py](/Users/swarteachou/Desktop/wuxian/agent_harness/core/agent_command.py)
+- [core/agent_command.py](core/agent_command.py)
   - 外部 agent command 的格式化和调用
-- [core/session_prompt.py](/Users/swarteachou/Desktop/wuxian/agent_harness/core/session_prompt.py)
+- [core/session_prompt.py](core/session_prompt.py)
   - session prompt 构建
-- [core/extensions.py](/Users/swarteachou/Desktop/wuxian/agent_harness/core/extensions.py)
+- [core/extensions.py](core/extensions.py)
   - planner / evaluator / contract 的稳定接口、默认实现、环境变量加载
 
 ## 状态文件

@@ -1,7 +1,7 @@
 # 试用说明
 
 文档定位：历史试用说明，保留最初的落地路径和演进背景。
-当前建议：日常使用优先看 [README.md](/Users/swarteachou/Desktop/wuxian/agent_harness/README.md)，需要看模块职责再看 [ARCHITECTURE.md](/Users/swarteachou/Desktop/wuxian/agent_harness/ARCHITECTURE.md)。
+当前建议：日常使用优先看 [README.md](README.md)，需要看模块职责再看 [ARCHITECTURE.md](ARCHITECTURE.md)。
 版本阶段：基于 Anthropic 第一代 long-running harness 思路的试用文档，仍可参考，但术语已从“feature”逐步升级为“work item”。
 
 这份说明面向“先把 harness 跑起来，再接 Claude Code 做一轮真实开发”的最小试用路径。
@@ -29,7 +29,7 @@ claude --version
 再确认当前项目 CLI 可用：
 
 ```bash
-cd /Users/swarteachou/Desktop/wuxian/agent_harness
+cd /path/to/agent_harness
 python3 main.py -h
 ```
 
@@ -68,7 +68,7 @@ EOF
 回到本项目目录，执行：
 
 ```bash
-cd /Users/swarteachou/Desktop/wuxian/agent_harness
+cd /path/to/agent_harness
 python3 main.py init \
   --repo-path /tmp/agent-harness-demo \
   --goal-file /tmp/agent-goal.md
@@ -100,7 +100,7 @@ python3 main.py init \
 这一步是为了确认 harness 自己工作正常。
 
 ```bash
-cd /Users/swarteachou/Desktop/wuxian/agent_harness
+cd /path/to/agent_harness
 python3 main.py run --repo-path /tmp/agent-harness-demo --max-sessions 1
 ```
 
@@ -136,18 +136,18 @@ cat /tmp/agent-harness-demo/claude-progress.txt
 
 项目里已经提供了一个最小包装脚本：
 
-- [scripts/run_claude_code_headless.sh](/Users/swarteachou/Desktop/wuxian/agent_harness/scripts/run_claude_code_headless.sh)
+- [scripts/run_claude_code_headless.sh](scripts/run_claude_code_headless.sh)
 
 先给它执行权限：
 
 ```bash
-chmod +x /Users/swarteachou/Desktop/wuxian/agent_harness/scripts/run_claude_code_headless.sh
+chmod +x /path/to/agent_harness/scripts/run_claude_code_headless.sh
 ```
 
 然后设置环境变量：
 
 ```bash
-export AGENT_HARNESS_AGENT_COMMAND="/Users/swarteachou/Desktop/wuxian/agent_harness/scripts/run_claude_code_headless.sh {prompt_path}"
+export AGENT_HARNESS_AGENT_COMMAND="/path/to/agent_harness/scripts/run_claude_code_headless.sh {prompt_path}"
 ```
 
 这个脚本会：
@@ -160,7 +160,7 @@ export AGENT_HARNESS_AGENT_COMMAND="/Users/swarteachou/Desktop/wuxian/agent_harn
 ## 6. 运行一轮真实 session
 
 ```bash
-cd /Users/swarteachou/Desktop/wuxian/agent_harness
+cd /path/to/agent_harness
 python3 main.py run --repo-path /tmp/agent-harness-demo --max-sessions 1
 ```
 
@@ -191,7 +191,7 @@ cat feature_list.json
 ## 7. 多跑几轮
 
 ```bash
-cd /Users/swarteachou/Desktop/wuxian/agent_harness
+cd /path/to/agent_harness
 python3 main.py run --repo-path /tmp/agent-harness-demo --max-sessions 3
 ```
 
