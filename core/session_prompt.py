@@ -57,7 +57,7 @@ You are continuing work on a repository from a fresh context window.
 
 ## Bearings
 1. Run `pwd`.
-2. Read `claude-progress.txt`, `feature_list.json`, and the recent git log.
+2. Read `agent-progress.txt`, `feature_list.json`, and the recent git log.
 3. Read and run `init.sh` before starting new work.
 4. If the smoke test fails, repair the baseline first and do not start new feature work.
 
@@ -77,10 +77,10 @@ You are continuing work on a repository from a fresh context window.
 
 ## Hard Rules
 1. Work on this work item only, except for prerequisite bug fixes exposed by verification.
-2. Do not mark the work item `status` as `completed` until verification succeeds. Keep `passes=true` in sync for compatibility.
-3. Update `claude-progress.txt` with what changed, how you verified it, remaining risks, and the next step.
-4. Leave the repository in a clean state suitable for the next session.
-5. Create a descriptive git commit before finishing.
+2. Do not edit `feature_list.json` to mark completion; the harness updates work item state after verification.
+3. Do not edit `agent-progress.txt`; the harness records progress after the session.
+4. Leave implementation changes in the working tree for the harness to verify and commit.
+5. Do not create a git commit; the harness creates the session commit after QA passes.
 
 ## Recent Progress
 {recent_progress or "(no prior progress notes)"}

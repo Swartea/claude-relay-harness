@@ -128,7 +128,7 @@ def run_validated_command(command: str, repo_path: Path) -> subprocess.Completed
         cwd=Path(repo_path).resolve(),
         capture_output=True,
         text=True,
-        env={**os.environ, "PYTHONPYCACHEPREFIX": "/tmp/agent_harness_pyc"},
+        env={**os.environ, "PYTHONPYCACHEPREFIX": "/tmp/agent_relay_pyc"},
     )
 
 
@@ -140,5 +140,5 @@ def run_validated_script(script_path: Path, repo_path: Path) -> subprocess.Compl
         cwd=Path(repo_path).resolve(),
         capture_output=True,
         text=True,
-        env={**os.environ, "PYTHONPYCACHEPREFIX": "/tmp/agent_harness_pyc"},
+        env={**os.environ, "PYTHONPYCACHEPREFIX": "/tmp/agent_relay_pyc"},
     )

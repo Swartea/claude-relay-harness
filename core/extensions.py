@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import importlib
+import json
 import logging
 import os
+import shlex
+import subprocess
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -19,9 +22,10 @@ from .repo_artifacts import (
 from .verifier import VerificationReport
 
 
-AGENT_HARNESS_PLANNER_ENV = "AGENT_HARNESS_PLANNER"
-AGENT_HARNESS_CONTRACT_BUILDER_ENV = "AGENT_HARNESS_CONTRACT_BUILDER"
-AGENT_HARNESS_EVALUATOR_ENV = "AGENT_HARNESS_EVALUATOR"
+AGENT_RELAY_AGENT_COMMAND_ENV = "AGENT_RELAY_AGENT_COMMAND"
+AGENT_RELAY_PLANNER_COMMAND_ENV = "AGENT_RELAY_PLANNER_COMMAND"
+AGENT_RELAY_CONTRACT_BUILDER_ENV = "AGENT_RELAY_CONTRACT_BUILDER"
+AGENT_RELAY_EVALUATOR_ENV = "AGENT_RELAY_EVALUATOR"
 
 EVALUATION_PASS = "pass"
 EVALUATION_FAIL = "fail"
@@ -182,6 +186,63 @@ def build_catalog_from_planner_result(planner_result: PlannerResult) -> FeatureC
     return FeatureCatalog(project_summary=project_summary, features=features)
 
 
+def planner_result_from_dict(data: dict[str, Any]) -> PlannerResult:
+    """Build planner output from command JSON."""
+    work_items = []
+    for raw_item in data.get("work_items", []):
+        work_items.append(
+            PlannedWorkItem(
+                id=str(raw_item.get("id", "")).strip(),
+                title=str(raw_item.get("title", "")).strip(),
+                description=str(raw_item.get("description", "")).strip(),
+                acceptance_criteria=list(raw_item.get("acceptance_criteria", [])),
+                verification_commands=list(raw_item.get("verification_commands", [])),
+                status=str(raw_item.get("status", WORK_ITEM_PENDING)).strip()
+                or WORK_ITEM_PENDING,
+                priority=raw_item.get("priority"),
+                notes=raw_item.get("notes"),
+            )
+        )
+    return PlannerResult(
+        project_summary=str(data.get("project_summary", "")).strip(),
+        work_items=work_items,
+    )
+
+
+def run_planner_command(
+    *,
+    command_template: str,
+    repo_path: Path,
+    goal_file: Path,
+    default_verification_commands: list[str],
+) -> PlannerResult:
+    """Run an external planner command and parse its JSON stdout."""
+    formatted = command_template.format(
+        repo_path=str(Path(repo_path).resolve()),
+        goal_file=str(Path(goal_file).resolve()),
+        default_verification_commands_json=json.dumps(
+            default_verification_commands,
+            ensure_ascii=False,
+        ),
+    )
+    args = shlex.split(formatted)
+    if not args:
+        raise ValueError(f"{AGENT_RELAY_PLANNER_COMMAND_ENV} resolved to an empty command.")
+
+    process = subprocess.run(
+        args,
+        cwd=Path(repo_path).resolve(),
+        check=True,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPYCACHEPREFIX": "/tmp/agent_relay_pyc"},
+    )
+    parsed = json.loads(process.stdout)
+    result = planner_result_from_dict(parsed)
+    validate_planner_result(result)
+    return result
+
+
 def validate_planner_result(planner_result: PlannerResult) -> None:
     """Raise ``ValueError`` when planner output is not safe to persist."""
     if not isinstance(planner_result, PlannerResult):
@@ -291,12 +352,7 @@ def load_extension_from_env(
 
 def planner_from_env(logger: logging.Logger) -> Planner:
     """Return the configured planner or the default no-op planner."""
-    planner = load_extension_from_env(
-        AGENT_HARNESS_PLANNER_ENV,
-        logger,
-        "planner",
-    )
-    return planner if planner is not None else NullPlanner()
+    return NullPlanner()
 
 
 def contract_builder_from_env(
@@ -304,7 +360,7 @@ def contract_builder_from_env(
 ) -> tuple[ContractBuilder, bool]:
     """Return the configured contract builder and whether it is custom."""
     builder = load_extension_from_env(
-        AGENT_HARNESS_CONTRACT_BUILDER_ENV,
+        AGENT_RELAY_CONTRACT_BUILDER_ENV,
         logger,
         "contract builder",
     )
@@ -316,7 +372,7 @@ def contract_builder_from_env(
 def evaluator_from_env(logger: logging.Logger) -> Evaluator:
     """Return the configured evaluator or the default pass-through evaluator."""
     evaluator = load_extension_from_env(
-        AGENT_HARNESS_EVALUATOR_ENV,
+        AGENT_RELAY_EVALUATOR_ENV,
         logger,
         "evaluator",
     )

@@ -12,9 +12,11 @@ from typing import Any, Iterable
 
 PROJECT_SPEC_FILENAME = "project_spec.md"
 FEATURE_LIST_FILENAME = "feature_list.json"
-PROGRESS_FILENAME = "claude-progress.txt"
+PROGRESS_FILENAME = "agent-progress.txt"
+LEGACY_PROGRESS_FILENAME = "claude-progress.txt"
 INIT_SCRIPT_FILENAME = "init.sh"
-INTERNAL_DIRNAME = ".agent_harness"
+INTERNAL_DIRNAME = ".agent_relay"
+LEGACY_INTERNAL_DIRNAME = ".agent_harness"
 SESSION_PROMPTS_DIRNAME = "session_prompts"
 SESSION_OUTCOMES_DIRNAME = "session_outcomes"
 
@@ -208,6 +210,10 @@ class RepoArtifacts:
         return self.repo_path / PROGRESS_FILENAME
 
     @property
+    def legacy_progress_path(self) -> Path:
+        return self.repo_path / LEGACY_PROGRESS_FILENAME
+
+    @property
     def init_script_path(self) -> Path:
         return self.repo_path / INIT_SCRIPT_FILENAME
 
@@ -216,12 +222,20 @@ class RepoArtifacts:
         return self.repo_path / INTERNAL_DIRNAME
 
     @property
+    def legacy_internal_dir(self) -> Path:
+        return self.repo_path / LEGACY_INTERNAL_DIRNAME
+
+    @property
     def session_prompts_dir(self) -> Path:
         return self.internal_dir / SESSION_PROMPTS_DIRNAME
 
     @property
     def session_outcomes_dir(self) -> Path:
         return self.internal_dir / SESSION_OUTCOMES_DIRNAME
+
+    @property
+    def legacy_session_outcomes_dir(self) -> Path:
+        return self.legacy_internal_dir / SESSION_OUTCOMES_DIRNAME
 
     def ensure_repo(self) -> None:
         """Ensure the repository path exists."""
@@ -279,10 +293,24 @@ class RepoArtifacts:
 
     def read_recent_progress(self, max_lines: int = 60) -> str:
         """Return a tail excerpt from the progress file."""
-        if not self.progress_path.exists():
+        path = self.progress_path
+        if not path.exists() and self.legacy_progress_path.exists():
+            path = self.legacy_progress_path
+        if not path.exists():
             return ""
-        lines = self.progress_path.read_text(encoding="utf-8").splitlines()
+        lines = path.read_text(encoding="utf-8").splitlines()
         return "\n".join(lines[-max_lines:])
+
+    def needs_progress_migration(self) -> bool:
+        """Return True when only the legacy progress artifact exists."""
+        return self.legacy_progress_path.exists() and not self.progress_path.exists()
+
+    def migrate_legacy_progress_file(self) -> bool:
+        """Rename the old progress artifact to the new neutral filename."""
+        if not self.needs_progress_migration():
+            return False
+        self.legacy_progress_path.rename(self.progress_path)
+        return True
 
     def write_init_script(self, commands: Iterable[str]) -> None:
         """Write the repo-local init script."""
@@ -308,6 +336,8 @@ class RepoArtifacts:
     def load_latest_session_outcome_data(self) -> dict[str, Any] | None:
         """Load the most recent persisted session outcome."""
         outcome_paths = sorted(self.session_outcomes_dir.glob("*.json"))
+        if not outcome_paths and self.legacy_session_outcomes_dir.exists():
+            outcome_paths = sorted(self.legacy_session_outcomes_dir.glob("*.json"))
         if not outcome_paths:
             return None
         return json.loads(outcome_paths[-1].read_text(encoding="utf-8"))
@@ -319,11 +349,12 @@ class RepoArtifacts:
             for path in (
                 self.project_spec_path,
                 self.feature_list_path,
-                self.progress_path,
                 self.init_script_path,
             )
             if not path.exists()
         ]
+        if not self.progress_path.exists() and not self.legacy_progress_path.exists():
+            missing.append(self.progress_path.name)
         if missing:
             raise FileNotFoundError(
                 f"Missing harness artifacts in {self.repo_path}: {', '.join(missing)}"

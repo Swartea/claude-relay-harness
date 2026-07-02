@@ -1,4 +1,4 @@
-"""Setup script for agent harness package."""
+"""Setup script for Agent Relay Harness package."""
 
 from setuptools import setup, find_packages
 from pathlib import Path
@@ -7,9 +7,9 @@ project_root = Path(__file__).parent
 readme = (project_root / "README.md").read_text()
 
 setup(
-    name="agent-harness",
+    name="agent-relay-harness",
     version="1.0.0",
-    description="Repository-scoped harness for long-running coding sessions",
+    description="Repository-scoped relay harness for long-running coding sessions",
     long_description=readme,
     long_description_content_type="text/markdown",
     author="Agent Team",
@@ -28,7 +28,7 @@ setup(
     },
     entry_points={
         "console_scripts": [
-            "agent-harness=core.cli:main",
+            "agent-relay=core.cli:main",
         ],
     },
     classifiers=[

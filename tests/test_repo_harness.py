@@ -17,12 +17,12 @@ from core.repo_harness import RepositoryHarness
 from core.security import SecurityError, validate_script
 
 
-ENV = {**os.environ, "PYTHONPYCACHEPREFIX": "/tmp/agent_harness_pyc"}
+ENV = {**os.environ, "PYTHONPYCACHEPREFIX": "/tmp/agent_relay_pyc"}
 EXTENSION_ENV_VARS = (
-    "AGENT_HARNESS_AGENT_COMMAND",
-    "AGENT_HARNESS_PLANNER",
-    "AGENT_HARNESS_CONTRACT_BUILDER",
-    "AGENT_HARNESS_EVALUATOR",
+    "AGENT_RELAY_AGENT_COMMAND",
+    "AGENT_RELAY_PLANNER_COMMAND",
+    "AGENT_RELAY_CONTRACT_BUILDER",
+    "AGENT_RELAY_EVALUATOR",
 )
 
 
@@ -73,12 +73,13 @@ class RepoHarnessTests(unittest.TestCase):
         self.assertGreaterEqual(result.feature_count, 3)
         self.assertTrue((self.repo_path / "project_spec.md").exists())
         self.assertTrue((self.repo_path / "feature_list.json").exists())
-        self.assertTrue((self.repo_path / "claude-progress.txt").exists())
+        self.assertTrue((self.repo_path / "agent-progress.txt").exists())
         self.assertTrue((self.repo_path / "init.sh").exists())
         self.assertTrue((self.repo_path / ".git").exists())
         exclude_text = (self.repo_path / ".git" / "info" / "exclude").read_text(
             encoding="utf-8"
         )
+        self.assertIn(".agent_relay/", exclude_text)
         self.assertIn(".agent_harness/", exclude_text)
         self.assertEqual(self._git(["status", "--short"], cwd=self.repo_path).strip(), "")
 
@@ -103,28 +104,49 @@ class RepoHarnessTests(unittest.TestCase):
 
         self.assertTrue(result.commit_created)
         log_output = self._git(["log", "--oneline", "-2"], cwd=self.repo_path)
-        self.assertIn("Initialize agent harness scaffolding", log_output)
+        self.assertIn("Initialize agent relay scaffolding", log_output)
 
-    def test_run_without_agent_command_generates_prompt_and_keeps_feature_pending(self) -> None:
+    def test_run_without_agent_command_generates_prompt_without_tracked_commit(self) -> None:
         RepositoryHarness(self.repo_path).initialize(self.goal_file)
+        baseline_head = self._git(["rev-parse", "HEAD"], cwd=self.repo_path)
 
         outcome = RepositoryHarness(self.repo_path).run(max_sessions=1)[0]
 
-        self.assertEqual(outcome.status, "pending_agent")
+        self.assertEqual(outcome.status, "prompt_ready")
         self.assertIsNotNone(outcome.prompt_path)
         self.assertTrue(outcome.prompt_path.exists())
         catalog = json.loads((self.repo_path / "feature_list.json").read_text())
         self.assertFalse(catalog["features"][0]["passes"])
         self.assertTrue(outcome.smoke_test_passed)
-        self.assertTrue(outcome.verification_passed)
-        self.assertTrue(outcome.commit_created)
+        self.assertIsNone(outcome.verification_passed)
+        self.assertFalse(outcome.commit_created)
         self.assertFalse(outcome.qa_passed)
         self.assertIsNone(outcome.qa_failure_stage)
-        self.assertEqual(self._latest_session_outcome_data()["status"], "pending_agent")
+        self.assertEqual(self._latest_session_outcome_data()["status"], "prompt_ready")
+        self.assertEqual(self._git(["rev-parse", "HEAD"], cwd=self.repo_path), baseline_head)
+        self.assertEqual(self._git(["status", "--short"], cwd=self.repo_path).strip(), "")
+
+    def test_run_migrates_legacy_progress_file_when_repo_is_clean(self) -> None:
+        RepositoryHarness(self.repo_path).initialize(self.goal_file)
+        progress_path = self.repo_path / "agent-progress.txt"
+        legacy_progress_path = self.repo_path / "claude-progress.txt"
+        progress_path.rename(legacy_progress_path)
+        self._git(["add", "-A"], cwd=self.repo_path)
+        self._git(["commit", "-m", "Simulate legacy progress artifact"], cwd=self.repo_path)
+
+        status = RepositoryHarness(self.repo_path).status()
+        self.assertIn("Harness initialized", status.recent_progress)
+
+        outcome = RepositoryHarness(self.repo_path).run(max_sessions=1)[0]
+
+        self.assertEqual(outcome.status, "prompt_ready")
+        self.assertTrue(progress_path.exists())
+        self.assertFalse(legacy_progress_path.exists())
         self.assertIn(
-            "agent_execution=skipped",
-            (self.repo_path / "claude-progress.txt").read_text(encoding="utf-8"),
+            "agent-relay: migrate progress artifact",
+            self._git(["log", "--oneline", "-2"], cwd=self.repo_path),
         )
+        self.assertEqual(self._git(["status", "--short"], cwd=self.repo_path).strip(), "")
 
     def test_run_with_agent_command_marks_feature_complete_and_leaves_repo_clean(self) -> None:
         RepositoryHarness(self.repo_path).initialize(self.goal_file)
@@ -132,29 +154,15 @@ class RepoHarnessTests(unittest.TestCase):
         agent_script.write_text(
             textwrap.dedent(
                 """
-                import json
-                import sys
                 from pathlib import Path
 
-                feature_id = sys.argv[1]
-                feature_list_path = Path("feature_list.json")
-                data = json.loads(feature_list_path.read_text(encoding="utf-8"))
-                for feature in data["features"]:
-                    if feature["id"] == feature_id:
-                        feature["status"] = "completed"
-                        feature["passes"] = True
-                        feature["last_updated"] = "test-session"
-                        break
-                feature_list_path.write_text(
-                    json.dumps(data, indent=2) + "\\n",
-                    encoding="utf-8",
-                )
+                Path("notes_app.py").write_text("NOTES = []\\n", encoding="utf-8")
                 """
             ).strip()
             + "\n",
             encoding="utf-8",
         )
-        os.environ["AGENT_HARNESS_AGENT_COMMAND"] = (
+        os.environ["AGENT_RELAY_AGENT_COMMAND"] = (
             f"{sys.executable} {agent_script} {{feature_id}}"
         )
 
@@ -164,6 +172,10 @@ class RepoHarnessTests(unittest.TestCase):
         self.assertTrue(outcome.smoke_test_passed)
         self.assertTrue(outcome.verification_passed)
         self.assertTrue(outcome.commit_created)
+        catalog = json.loads((self.repo_path / "feature_list.json").read_text())
+        self.assertEqual(catalog["features"][0]["status"], "completed")
+        self.assertTrue(catalog["features"][0]["passes"])
+        self.assertIn("Agent Relay session", catalog["features"][0]["notes"])
         status_output = self._git(["status", "--short"], cwd=self.repo_path)
         self.assertEqual(status_output.strip(), "")
 
@@ -193,7 +205,7 @@ class RepoHarnessTests(unittest.TestCase):
             + "\n",
             encoding="utf-8",
         )
-        os.environ["AGENT_HARNESS_AGENT_COMMAND"] = (
+        os.environ["AGENT_RELAY_AGENT_COMMAND"] = (
             f"{sys.executable} {agent_script} {{feature_id}}"
         )
 
@@ -220,7 +232,7 @@ class RepoHarnessTests(unittest.TestCase):
         self.assertIn("?? notes.txt", status_output)
         self.assertIn(
             "repo_dirty_check=fail",
-            (self.repo_path / "claude-progress.txt").read_text(encoding="utf-8"),
+            (self.repo_path / "agent-progress.txt").read_text(encoding="utf-8"),
         )
 
     def test_baseline_failure_blocks_feature_work(self) -> None:
@@ -241,7 +253,7 @@ class RepoHarnessTests(unittest.TestCase):
         self.assertEqual(outcome.qa_failure_stage, "baseline_pre")
         self.assertIn(
             "baseline_pre=fail",
-            (self.repo_path / "claude-progress.txt").read_text(encoding="utf-8"),
+            (self.repo_path / "agent-progress.txt").read_text(encoding="utf-8"),
         )
 
     def test_run_fails_when_work_item_verifier_fails(self) -> None:
@@ -282,7 +294,7 @@ class RepoHarnessTests(unittest.TestCase):
             + "\n",
             encoding="utf-8",
         )
-        os.environ["AGENT_HARNESS_AGENT_COMMAND"] = (
+        os.environ["AGENT_RELAY_AGENT_COMMAND"] = (
             f"{sys.executable} {agent_script} {{feature_id}}"
         )
 
@@ -295,31 +307,35 @@ class RepoHarnessTests(unittest.TestCase):
         self.assertEqual(outcome.qa_failure_stage, "verifier")
         self.assertEqual(self._latest_session_outcome_data()["qa_failure_stage"], "verifier")
 
-    def test_initialize_uses_planner_extension_from_env(self) -> None:
-        self._write_extension_module(
-            "planner_extension",
-            """
-            from core.extensions import PlannedWorkItem, PlannerResult
+    def test_initialize_uses_planner_command_from_env(self) -> None:
+        planner_script = self.root / "planner_command.py"
+        planner_script.write_text(
+            textwrap.dedent(
+                """
+                import json
 
-            class DemoPlanner:
-                def plan(self, repo_path, spec_text, default_verification_commands):
-                    return PlannerResult(
-                        project_summary="Planner summary",
-                        work_items=[
-                            PlannedWorkItem(
-                                id="plan-001",
-                                title="Planner item",
-                                description="Planner-generated work item",
-                                acceptance_criteria=["Planner acceptance"],
-                                verification_commands=["echo planner verifier"],
-                                status="pending",
-                                notes="planner note",
-                            )
-                        ],
-                    )
-            """,
+                print(json.dumps({
+                    "project_summary": "Planner summary",
+                    "work_items": [
+                        {
+                            "id": "plan-001",
+                            "title": "Planner item",
+                            "description": "Planner-generated work item",
+                            "acceptance_criteria": ["Planner acceptance"],
+                            "verification_commands": ["echo planner verifier"],
+                            "status": "pending",
+                            "notes": "planner note",
+                        }
+                    ],
+                }))
+                """
+            ).strip()
+            + "\n",
+            encoding="utf-8",
         )
-        os.environ["AGENT_HARNESS_PLANNER"] = "planner_extension:DemoPlanner"
+        os.environ["AGENT_RELAY_PLANNER_COMMAND"] = (
+            f"{sys.executable} {planner_script}"
+        )
 
         RepositoryHarness(self.repo_path).initialize(self.goal_file)
 
@@ -333,17 +349,11 @@ class RepoHarnessTests(unittest.TestCase):
             ["echo planner verifier"],
         )
 
-    def test_initialize_falls_back_when_planner_returns_invalid_result(self) -> None:
-        self._write_extension_module(
-            "invalid_planner_extension",
-            """
-            class InvalidPlanner:
-                def plan(self, repo_path, spec_text, default_verification_commands):
-                    return "invalid"
-            """,
-        )
-        os.environ["AGENT_HARNESS_PLANNER"] = (
-            "invalid_planner_extension:InvalidPlanner"
+    def test_initialize_falls_back_when_planner_command_returns_invalid_result(self) -> None:
+        planner_script = self.root / "invalid_planner_command.py"
+        planner_script.write_text("print('invalid json')\n", encoding="utf-8")
+        os.environ["AGENT_RELAY_PLANNER_COMMAND"] = (
+            f"{sys.executable} {planner_script}"
         )
 
         result = RepositoryHarness(self.repo_path).initialize(self.goal_file)
@@ -383,10 +393,10 @@ class RepoHarnessTests(unittest.TestCase):
                 return BlockingEvaluator()
             """,
         )
-        os.environ["AGENT_HARNESS_AGENT_COMMAND"] = (
+        os.environ["AGENT_RELAY_AGENT_COMMAND"] = (
             f"{sys.executable} {agent_script} {{feature_id}}"
         )
-        os.environ["AGENT_HARNESS_EVALUATOR"] = (
+        os.environ["AGENT_RELAY_EVALUATOR"] = (
             "evaluator_factory_extension:build_evaluator"
         )
 
@@ -416,10 +426,10 @@ class RepoHarnessTests(unittest.TestCase):
                     )
             """,
         )
-        os.environ["AGENT_HARNESS_AGENT_COMMAND"] = (
+        os.environ["AGENT_RELAY_AGENT_COMMAND"] = (
             f"{sys.executable} {agent_script} {{feature_id}}"
         )
-        os.environ["AGENT_HARNESS_EVALUATOR"] = "needs_review_extension:NeedsReviewEvaluator"
+        os.environ["AGENT_RELAY_EVALUATOR"] = "needs_review_extension:NeedsReviewEvaluator"
 
         outcome = RepositoryHarness(self.repo_path).run(max_sessions=1)[0]
 
@@ -434,7 +444,7 @@ class RepoHarnessTests(unittest.TestCase):
         RepositoryHarness(self.repo_path).initialize(self.goal_file)
         agent_script = self.root / "failing_agent_runner.py"
         agent_script.write_text("raise SystemExit(1)\n", encoding="utf-8")
-        os.environ["AGENT_HARNESS_AGENT_COMMAND"] = f"{sys.executable} {agent_script}"
+        os.environ["AGENT_RELAY_AGENT_COMMAND"] = f"{sys.executable} {agent_script}"
 
         outcome = RepositoryHarness(self.repo_path).run(max_sessions=1)[0]
 
@@ -447,7 +457,7 @@ class RepoHarnessTests(unittest.TestCase):
         )
         self.assertIn(
             "agent_execution=fail",
-            (self.repo_path / "claude-progress.txt").read_text(encoding="utf-8"),
+            (self.repo_path / "agent-progress.txt").read_text(encoding="utf-8"),
         )
 
     def test_baseline_regression_is_recorded_in_progress_and_outcome(self) -> None:
@@ -482,7 +492,7 @@ class RepoHarnessTests(unittest.TestCase):
             + "\n",
             encoding="utf-8",
         )
-        os.environ["AGENT_HARNESS_AGENT_COMMAND"] = (
+        os.environ["AGENT_RELAY_AGENT_COMMAND"] = (
             f"{sys.executable} {agent_script} {{feature_id}}"
         )
 
@@ -492,7 +502,7 @@ class RepoHarnessTests(unittest.TestCase):
         self.assertEqual(outcome.qa_failure_stage, "baseline_post")
         self.assertIn(
             "baseline_post=fail",
-            (self.repo_path / "claude-progress.txt").read_text(encoding="utf-8"),
+            (self.repo_path / "agent-progress.txt").read_text(encoding="utf-8"),
         )
 
     def test_status_reports_next_feature_and_progress(self) -> None:
@@ -511,7 +521,7 @@ class RepoHarnessTests(unittest.TestCase):
 
         status = RepositoryHarness(self.repo_path).status()
 
-        self.assertEqual(status.last_session_status, "pending_agent")
+        self.assertEqual(status.last_session_status, "prompt_ready")
         self.assertIn("agent_execution=skipped", status.last_qa_summary)
 
     def test_cli_init_and_status_commands(self) -> None:
@@ -540,7 +550,7 @@ class RepoHarnessTests(unittest.TestCase):
             env=ENV,
         )
 
-        self.assertIn("Initialized harness", init_process.stdout)
+        self.assertIn("Initialized Agent Relay", init_process.stdout)
         self.assertIn("Work items:", status_process.stdout)
 
     def test_package_cli_imports_without_path_hack(self) -> None:
@@ -583,7 +593,7 @@ class RepoHarnessTests(unittest.TestCase):
         return process.stdout
 
     def _latest_session_outcome_data(self) -> dict:
-        outcome_dir = self.repo_path / ".agent_harness" / "session_outcomes"
+        outcome_dir = self.repo_path / ".agent_relay" / "session_outcomes"
         outcome_paths = sorted(outcome_dir.glob("*.json"))
         self.assertTrue(outcome_paths)
         return json.loads(outcome_paths[-1].read_text(encoding="utf-8"))

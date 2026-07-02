@@ -8,19 +8,19 @@ from pathlib import Path
 
 from .agent_command import AgentCommandRunner
 from .extensions import (
-    AGENT_HARNESS_CONTRACT_BUILDER_ENV,
-    AGENT_HARNESS_EVALUATOR_ENV,
-    AGENT_HARNESS_PLANNER_ENV,
+    AGENT_RELAY_AGENT_COMMAND_ENV,
+    AGENT_RELAY_CONTRACT_BUILDER_ENV,
+    AGENT_RELAY_EVALUATOR_ENV,
+    AGENT_RELAY_PLANNER_COMMAND_ENV,
     DefaultContractBuilder,
     EvaluationResult,
     NullEvaluator,
-    NullPlanner,
     SessionContract,
     build_catalog_from_planner_result,
     load_extension_from_env,
     reset_feature_completion,
+    run_planner_command,
     validate_evaluation_result,
-    validate_planner_result,
     validate_session_contract,
 )
 from .git_ops import RepositoryGitOps
@@ -36,13 +36,20 @@ from .harness_types import (
     QA_STAGE_EVALUATOR,
     QA_STAGE_ORDER,
     QA_STAGE_REPO_DIRTY_CHECK,
+    QA_STAGE_STATE_UPDATE,
     QA_STAGE_VERIFIER,
     QAResult,
     SessionOutcome,
     format_qa_summary,
 )
 from .logger import setup_logger
-from .repo_artifacts import RepoArtifacts, build_feature_catalog, session_timestamp
+from .repo_artifacts import (
+    WORK_ITEM_COMPLETED,
+    RepoArtifacts,
+    build_feature_catalog,
+    session_timestamp,
+    utc_timestamp,
+)
 from .session_prompt import build_session_prompt, slugify_description
 from .verifier import (
     VerificationReport,
@@ -57,7 +64,7 @@ from .verifier import (
 HARNESS_TRACKED_FILES = (
     "project_spec.md",
     "feature_list.json",
-    "claude-progress.txt",
+    "agent-progress.txt",
     "init.sh",
 )
 
@@ -73,19 +80,13 @@ class RepositoryHarness:
         )
         self.git = RepositoryGitOps(self.repo_path)
         self.agent_runner = AgentCommandRunner(
-            self.repo_path, os.getenv("AGENT_HARNESS_AGENT_COMMAND")
+            self.repo_path, os.getenv(AGENT_RELAY_AGENT_COMMAND_ENV)
         )
-
-        loaded_planner = load_extension_from_env(
-            AGENT_HARNESS_PLANNER_ENV,
-            self.logger,
-            "planner",
-        )
-        self.planner = loaded_planner if loaded_planner is not None else NullPlanner()
+        self.planner_command = os.getenv(AGENT_RELAY_PLANNER_COMMAND_ENV, "").strip()
 
         self.default_contract_builder = DefaultContractBuilder()
         loaded_contract_builder = load_extension_from_env(
-            AGENT_HARNESS_CONTRACT_BUILDER_ENV,
+            AGENT_RELAY_CONTRACT_BUILDER_ENV,
             self.logger,
             "contract builder",
         )
@@ -97,7 +98,7 @@ class RepositoryHarness:
 
         self.default_evaluator = NullEvaluator()
         loaded_evaluator = load_extension_from_env(
-            AGENT_HARNESS_EVALUATOR_ENV,
+            AGENT_RELAY_EVALUATOR_ENV,
             self.logger,
             "evaluator",
         )
@@ -114,7 +115,7 @@ class RepositoryHarness:
         self.artifacts.ensure_repo()
         spec_text = goal_path.read_text(encoding="utf-8")
         verification_commands = detect_default_verification_commands(self.repo_path)
-        catalog = self._build_catalog(spec_text, verification_commands)
+        catalog = self._build_catalog(spec_text, verification_commands, goal_path)
 
         self.artifacts.write_project_spec(spec_text)
         self.artifacts.save_feature_catalog(catalog)
@@ -127,12 +128,12 @@ class RepositoryHarness:
             ),
             verification="Initializer artifacts were generated.",
             risks="Initial work item decomposition is heuristic and may need refinement.",
-            next_step="Run the harness to pick the next unfinished work item.",
+            next_step="Run Agent Relay to pick the next unfinished work item.",
         )
 
         commit_created = self.git.initialize_baseline(
             HARNESS_TRACKED_FILES,
-            "Initialize agent harness scaffolding",
+            "Initialize agent relay scaffolding",
         )
         return InitializationResult(
             repo_path=self.repo_path,
@@ -145,6 +146,8 @@ class RepositoryHarness:
         self.artifacts.ensure_repo()
         self.artifacts.validate_required_files()
         self.git.ensure_internal_excludes()
+        if not self.git.repo_is_dirty() and self.artifacts.migrate_legacy_progress_file():
+            self.git.commit_if_dirty("agent-relay: migrate progress artifact")
 
         outcomes: list[SessionOutcome] = []
         for _ in range(max_sessions):
@@ -235,7 +238,7 @@ class RepositoryHarness:
                 verification=format_process_summary(baseline_result),
                 risks="Repository baseline is broken; new work was skipped.",
                 next_step="Repair the baseline and rerun the harness.",
-                commit_message="agent-harness: record blocked baseline session",
+                commit_message="agent-relay: record blocked baseline session",
             )
 
         if next_feature is None:
@@ -260,7 +263,7 @@ class RepositoryHarness:
                 verification="Baseline smoke test passed.",
                 risks="Manual review may still add more work items.",
                 next_step="Review the work item list if the product scope changed.",
-                commit_message="agent-harness: confirm all tracked work items completed",
+                commit_message="agent-relay: confirm all tracked work items completed",
             )
 
         contract = self._build_contract(next_feature)
@@ -306,7 +309,7 @@ class RepositoryHarness:
                 )
         else:
             agent_error = (
-                "AGENT_HARNESS_AGENT_COMMAND is not configured; only the session prompt "
+                "AGENT_RELAY_AGENT_COMMAND is not configured; only the session prompt "
                 "was generated."
             )
             self._set_qa_result(
@@ -314,6 +317,34 @@ class RepositoryHarness:
                 QA_STAGE_AGENT_EXECUTION,
                 QA_RESULT_SKIPPED,
                 agent_error,
+            )
+            outcome = SessionOutcome(
+                session_id=session_id,
+                feature_id=next_feature.id,
+                status="prompt_ready",
+                message="Session prompt generated; no agent command was configured.",
+                prompt_path=prompt_path,
+                smoke_test_passed=True,
+                commit_created=False,
+                verification_passed=None,
+                evaluator_result=None,
+                qa_passed=False,
+                qa_failure_stage=None,
+                qa_results=self._ordered_qa_results(qa_results),
+                failure_reason="agent_not_configured",
+            )
+            return self._record_outcome(
+                outcome,
+                title="Session prompt_ready",
+                verification=(
+                    "Baseline smoke before session: "
+                    + format_process_summary(baseline_result)
+                ),
+                risks="No implementation occurred during this session.",
+                next_step=(
+                    f"Configure {AGENT_RELAY_AGENT_COMMAND_ENV} and rerun Agent Relay."
+                ),
+                record_progress=False,
             )
 
         post_smoke_result = run_baseline_smoke_test(
@@ -356,6 +387,7 @@ class RepositoryHarness:
 
         verification_ok = smoke_ok and verification_report.passed
         evaluation_result: EvaluationResult | None = None
+        state_update_summary = "State update skipped because QA did not pass."
         if agent_configured and not agent_error and verification_ok:
             evaluation_result = self._evaluate_feature(
                 current_feature,
@@ -370,12 +402,48 @@ class RepositoryHarness:
             )
             if evaluation_result.result != "pass" and current_feature.passes:
                 reset_feature_completion(current_feature)
+                state_update_summary = (
+                    "Work item completion was reset because evaluator did not pass."
+                )
         else:
             self._set_qa_result(
                 qa_results,
                 QA_STAGE_EVALUATOR,
                 QA_RESULT_SKIPPED,
                 "Evaluator skipped because execution or verification did not complete.",
+            )
+            if agent_configured and current_feature.passes:
+                reset_feature_completion(current_feature)
+                state_update_summary = (
+                    "Work item completion was reset because verification did not pass."
+                )
+
+        if evaluation_result and evaluation_result.result == "pass":
+            current_feature.status = WORK_ITEM_COMPLETED
+            current_feature.last_updated = utc_timestamp()
+            current_feature.notes = (
+                f"Completed by Agent Relay session {session_id} after QA passed."
+            )
+            state_update_summary = "Work item marked completed by Agent Relay."
+            self._set_qa_result(
+                qa_results,
+                QA_STAGE_STATE_UPDATE,
+                QA_RESULT_PASS,
+                state_update_summary,
+            )
+        elif state_update_summary.startswith("Work item completion was reset"):
+            self._set_qa_result(
+                qa_results,
+                QA_STAGE_STATE_UPDATE,
+                QA_RESULT_PASS,
+                state_update_summary,
+            )
+        else:
+            self._set_qa_result(
+                qa_results,
+                QA_STAGE_STATE_UPDATE,
+                QA_RESULT_SKIPPED,
+                state_update_summary,
             )
 
         self.artifacts.save_feature_catalog(catalog)
@@ -395,7 +463,7 @@ class RepositoryHarness:
             status = "pending_agent"
             message = "Session prompt generated but no agent command was executed."
             risks = "No implementation occurred during this session."
-            next_step = "Configure AGENT_HARNESS_AGENT_COMMAND and rerun the harness."
+            next_step = "Configure AGENT_RELAY_AGENT_COMMAND and rerun Agent Relay."
             failure_reason = "agent_not_configured"
         elif agent_error:
             status = "agent_failed"
@@ -435,16 +503,6 @@ class RepositoryHarness:
             risks = "Automated checks passed but completion still needs manual judgment."
             next_step = "Review the evaluator note before accepting the work item."
             failure_reason = "evaluator_needs_review"
-        elif not current_feature.passes:
-            status = "incomplete"
-            message = (
-                f"Work item {current_feature.id} passed verification but was not marked completed."
-            )
-            risks = "The repository state and work item status are out of sync."
-            next_step = (
-                "Update feature_list.json so the work item status reflects the verified result."
-            )
-            failure_reason = "work_item_status_incomplete"
         else:
             status = "completed"
             message = f"Work item {current_feature.id} passed verification."
@@ -483,7 +541,7 @@ class RepositoryHarness:
             failure_reason=failure_reason,
         )
         commit_message = (
-            f"agent-harness: {current_feature.id} "
+            f"agent-relay: {current_feature.id} "
             f"{slugify_description(current_feature.title)}"
         )
         return self._record_outcome(
@@ -536,19 +594,23 @@ class RepositoryHarness:
         self,
         spec_text: str,
         verification_commands: list[str],
+        goal_path: Path,
     ):
         """Build a feature catalog with planner fallback."""
-        try:
-            planner_result = self.planner.plan(
-                self.repo_path,
-                spec_text,
-                list(verification_commands),
-            )
-            if planner_result is not None:
-                validate_planner_result(planner_result)
+        if self.planner_command:
+            try:
+                planner_result = run_planner_command(
+                    command_template=self.planner_command,
+                    repo_path=self.repo_path,
+                    goal_file=goal_path,
+                    default_verification_commands=list(verification_commands),
+                )
                 return build_catalog_from_planner_result(planner_result)
-        except Exception as exc:
-            self.logger.warning("Planner failed; falling back to heuristic catalog: %s", exc)
+            except Exception as exc:
+                self.logger.warning(
+                    "Planner command failed; falling back to heuristic catalog: %s",
+                    exc,
+                )
 
         return build_feature_catalog(
             spec_text,
@@ -613,6 +675,7 @@ class RepositoryHarness:
         risks: str,
         next_step: str,
         commit_message: str | None = None,
+        record_progress: bool = True,
     ) -> SessionOutcome:
         """Append progress, optionally commit, and persist the structured outcome."""
         qa_summary = format_qa_summary(
@@ -620,16 +683,17 @@ class RepositoryHarness:
             outcome.qa_passed,
             outcome.qa_failure_stage,
         )
-        self.artifacts.append_progress_entry(
-            title=title,
-            session_id=outcome.session_id,
-            feature_id=outcome.feature_id,
-            summary=outcome.message,
-            qa_summary=qa_summary,
-            verification=verification,
-            risks=risks,
-            next_step=next_step,
-        )
+        if record_progress:
+            self.artifacts.append_progress_entry(
+                title=title,
+                session_id=outcome.session_id,
+                feature_id=outcome.feature_id,
+                summary=outcome.message,
+                qa_summary=qa_summary,
+                verification=verification,
+                risks=risks,
+                next_step=next_step,
+            )
         if commit_message:
             outcome.commit_created = self.git.commit_if_dirty(commit_message)
         self.artifacts.write_session_outcome_data(outcome.session_id, outcome.to_dict())

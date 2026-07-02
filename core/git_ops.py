@@ -8,8 +8,8 @@ from pathlib import Path
 from typing import Iterable
 
 
-DEFAULT_INTERNAL_EXCLUDES = (".agent_harness/",)
-PROCESS_ENV = {**os.environ, "PYTHONPYCACHEPREFIX": "/tmp/agent_harness_pyc"}
+DEFAULT_INTERNAL_EXCLUDES = (".agent_relay/", ".agent_harness/")
+PROCESS_ENV = {**os.environ, "PYTHONPYCACHEPREFIX": "/tmp/agent_relay_pyc"}
 
 
 class RepositoryGitOps:
@@ -48,9 +48,9 @@ class RepositoryGitOps:
         name = self.optional(["config", "user.name"])
         email = self.optional(["config", "user.email"])
         if not name:
-            self.run(["config", "user.name", "Agent Harness"])
+            self.run(["config", "user.name", "Agent Relay Harness"])
         if not email:
-            self.run(["config", "user.email", "agent-harness@example.invalid"])
+            self.run(["config", "user.email", "agent-relay@example.invalid"])
 
     def ensure_internal_excludes(self) -> None:
         """Keep internal harness files out of normal user commits."""

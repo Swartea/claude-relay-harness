@@ -10,7 +10,7 @@ from pathlib import Path
 from .repo_artifacts import FeatureItem
 
 
-PROCESS_ENV = {**os.environ, "PYTHONPYCACHEPREFIX": "/tmp/agent_harness_pyc"}
+PROCESS_ENV = {**os.environ, "PYTHONPYCACHEPREFIX": "/tmp/agent_relay_pyc"}
 
 
 class AgentCommandRunner:
@@ -27,7 +27,7 @@ class AgentCommandRunner:
     def run(self, prompt_path: Path, feature: FeatureItem) -> None:
         """Invoke the configured external coding agent."""
         if not self.command_template:
-            raise ValueError("AGENT_HARNESS_AGENT_COMMAND is not configured.")
+            raise ValueError("AGENT_RELAY_AGENT_COMMAND is not configured.")
 
         formatted = self.command_template.format(
             repo_path=str(self.repo_path),
@@ -41,7 +41,7 @@ class AgentCommandRunner:
         )
         args = shlex.split(formatted)
         if not args:
-            raise ValueError("AGENT_HARNESS_AGENT_COMMAND resolved to an empty command.")
+            raise ValueError("AGENT_RELAY_AGENT_COMMAND resolved to an empty command.")
 
         subprocess.run(
             args,

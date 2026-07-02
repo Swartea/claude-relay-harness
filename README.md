@@ -1,145 +1,116 @@
-# Agent Harness
+# Agent Relay Harness
 
-这是一个“帮你盯着一个代码仓库持续干活”的小工具。
+[中文说明](README.zh.md)
 
-你给它两个东西：
+Agent Relay Harness is a repository-scoped workflow controller for long-running coding sessions.
 
-- 一个本地代码仓库
-- 一份你想做什么的目标说明
+Give it a local git repository and a goal file. It turns the goal into tracked work items, prepares a focused prompt for one item at a time, runs your external coding agent, verifies the result, records progress, and commits the session outcome.
 
-它会帮你把目标拆成小任务，然后每一轮都按固定顺序推进：
+It is intentionally agent-neutral. The relay can call any CLI or wrapper script through `AGENT_RELAY_AGENT_COMMAND`.
 
-1. 先看当前进度
-2. 先做最基本检查
-3. 选一个任务
-4. 让 AI 或人工去实现
-5. 跑验证
-6. 记录结果
-7. 提交 git
+## What It Does
 
-如果你是第一次看这个项目，可以把它理解成：
+- Creates `project_spec.md`, `feature_list.json`, `agent-progress.txt`, `init.sh`, and `.agent_relay/` inside the target repository.
+- Runs each session against one unfinished work item.
+- Keeps the repository baseline checked before and after agent execution.
+- Runs work-item verification commands and an optional evaluator.
+- Marks work items completed only after QA passes.
+- Records structured session outcomes under `.agent_relay/session_outcomes/`.
+- Commits tracked session changes with an `agent-relay:` commit prefix.
 
-- 它不是“自动写完所有代码的魔法工具”
-- 它更像“帮你管流程、管检查、管记录、管提交”的外壳
+## What It Does Not Do
 
-开发者视角的结构说明见 [ARCHITECTURE.md](ARCHITECTURE.md)。
-历史试用说明见 [TRIAL_GUIDE.md](TRIAL_GUIDE.md)。
+- It does not require a remote service.
+- It does not manage multiple repositories.
+- It does not create PRs, run CI, or release software.
+- It does not implement code by itself unless you configure an external agent command.
 
-## 先说人话：它能帮你做什么
+## Requirements
 
-- 把一份需求说明变成 `feature_list.json`
-- 在仓库里保存进度，下一轮可以接着跑
-- 每次只推进一个任务，避免上下文乱掉
-- 在完成前先跑检查，不通过就不算完成
-- 把每一轮结果写进 `claude-progress.txt`
-- 把每一轮结果提交到 git
-
-## 它不做什么
-
-这版只做单仓库，不做这些事：
-
-- 不管多个 repo
-- 不帮你编排 PR / CI / release
-- 不带重型浏览器自动化测试系统
-- 不依赖远程服务才能跑起来
-
-## 你需要准备什么
-
-最少准备这几样：
-
-- Python 3
+- Python 3.9+
 - git
-- 一个本地仓库
-- 一份目标说明文件，比如 `goal.md`
+- A local target repository
+- A goal file, such as `goal.md`
 
-如果你想让它真的去“调用 AI 写代码”，还要额外准备一个外部 agent 命令。
+## Quick Start
 
-## 3 分钟上手
-
-先进入项目目录：
+Install the project locally:
 
 ```bash
-cd /path/to/agent_harness
+cd /path/to/agent-relay-harness
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[dev]'
 ```
 
-先看帮助：
+Check the CLI:
 
 ```bash
-python3 main.py -h
+agent-relay --help
 ```
 
-### 第一步：准备一个目标说明文件
-
-比如新建一个 `goal.md`：
+Prepare a goal file:
 
 ```md
-# 目标
+# Goal
 
-- 做一个极简待办工具
-- 支持新增待办
-- 支持列出待办
-- 支持标记完成
+- Build a small todo CLI
+- Support adding todos
+- Support listing todos
+- Support marking todos complete
 ```
 
-### 第二步：初始化目标仓库
+Initialize a target repository:
 
 ```bash
-python3 main.py init --repo-path /path/to/your/repo --goal-file /path/to/goal.md
+agent-relay init --repo-path /path/to/your/repo --goal-file /path/to/goal.md
 ```
 
-这一步做的事很简单：
-
-- 读取你的目标说明
-- 生成任务列表
-- 生成进度文件
-- 生成最基本检查脚本
-- 提交一次初始化 git commit
-
-### 第三步：运行一轮 session
+Run one session:
 
 ```bash
-python3 main.py run --repo-path /path/to/your/repo --max-sessions 1
+agent-relay run --repo-path /path/to/your/repo --max-sessions 1
 ```
 
-### 第四步：看当前状态
+Inspect progress:
 
 ```bash
-python3 main.py status --repo-path /path/to/your/repo
+agent-relay status --repo-path /path/to/your/repo
 ```
 
-## 如果你什么都不配，它会发生什么
+## Core Workflow
 
-这是很多人第一次会困惑的地方。
+`init` runs once:
 
-如果你没有配置外部 AI agent，`run` 还是会正常执行，但它只会：
+1. Reads the goal file.
+2. Builds `feature_list.json`.
+3. Writes `project_spec.md`, `agent-progress.txt`, and `init.sh`.
+4. Creates an initialization commit.
 
-- 检查仓库现在是不是干净的
-- 跑基础检查
-- 选一个任务
-- 生成本轮 prompt
-- 跑验证逻辑
-- 写进度记录
-- 提交 harness 自己的记录
+`run` can be repeated:
 
-它**不会真的改你的业务代码**。
+1. Checks that the repository is clean.
+2. Migrates a legacy `claude-progress.txt` file to `agent-progress.txt` when needed.
+3. Runs the baseline script.
+4. Selects the next unfinished work item.
+5. Writes a session prompt and contract.
+6. Calls the configured external agent, or returns `prompt_ready` if no agent is configured.
+7. Runs baseline and work-item verification.
+8. Runs the evaluator.
+9. Marks the work item completed when QA passes.
+10. Records progress, writes a structured outcome, and commits tracked changes.
 
-也就是说：
+## Configuration
 
-- `run` 能跑
-- 但不会自动写代码
-- 你会得到一份 prompt，可以拿去给外部 agent 用
+### Agent Command
 
-## 如果你想让它真的调用 AI 写代码
-
-需要配置环境变量 `AGENT_HARNESS_AGENT_COMMAND`。
-
-例如：
+Set `AGENT_RELAY_AGENT_COMMAND` to let the relay call an external coding agent:
 
 ```bash
-export AGENT_HARNESS_AGENT_COMMAND='your-agent-cli --repo {repo_path} --prompt {prompt_path}'
+export AGENT_RELAY_AGENT_COMMAND='your-agent-cli --repo {repo_path} --prompt {prompt_path}'
 ```
 
-可用占位符有：
+Supported placeholders:
 
 - `{repo_path}`
 - `{prompt_path}`
@@ -150,193 +121,95 @@ export AGENT_HARNESS_AGENT_COMMAND='your-agent-cli --repo {repo_path} --prompt {
 - `{work_item_title}`
 - `{work_item_description}`
 
-你可以把它理解成：
+When this variable is not set, `run` still generates the prompt and stores the internal outcome, but it does not run post-session verification, update tracked progress, or create a no-op commit.
 
-- harness 负责准备上下文和流程
-- 外部 agent 负责真正去改代码
+### Planner Command
 
-## 仓库里会多出哪些文件
-
-初始化后，目标仓库里会多出这些工件：
-
-- `project_spec.md`
-- `feature_list.json`
-- `claude-progress.txt`
-- `init.sh`
-- `.agent_harness/`
-
-它们分别是干什么的：
-
-- `project_spec.md`
-  - 保存目标说明，方便后续每轮都能看到
-- `feature_list.json`
-  - 任务列表。哪个做完了，哪个没做完，都看这个
-- `claude-progress.txt`
-  - 人能直接看的进度日志
-- `init.sh`
-  - 每轮开始和结束都会跑的基础检查脚本
-- `.agent_harness/`
-  - harness 自己的内部目录，放 prompt、outcome 等记录
-
-## 一轮 `run` 到底做了什么
-
-如果你想先快速理解这个工具，最重要的不是某一步失败后跳到哪里，而是它的**重复工作方式**：
-
-- `init` 只做一次
-- `run` 可以反复执行很多轮
-- 每一轮只推进一个任务
-- 跑完一轮后，再看状态，再开下一轮
-
-先看整体闭环：
-
-```mermaid
-flowchart LR
-    A["写目标说明<br/>goal.md"] --> B["init<br/>生成工件和初始任务"]
-    B --> C["run 一轮 session<br/>只推进 1 个任务"]
-    C --> D["看结果<br/>status / progress / git diff"]
-    D --> E{"任务都完成了吗？"}
-    E -- "没有" --> C
-    E -- "完成了" --> F["结束"]
-```
-
-再把单轮 `run` 展开来看，它内部是这条固定流水线：
-
-1. 先确认仓库是不是干净的
-2. 跑 `init.sh`
-3. 从 `feature_list.json` 里挑一个还没完成的任务
-4. 生成本轮 session prompt 和 contract
-5. 调用外部 agent，或者只生成 prompt
-6. 再跑一遍 `init.sh`
-7. 再跑这个任务自己的验证命令
-8. evaluator 决定这轮能不能算完成
-9. 写进度、写 outcome、做 git 提交
-
-流程图如下：
-
-```mermaid
-flowchart LR
-    A["检查仓库是否干净"] --> B["运行 baseline pre<br/>init.sh"]
-    B --> C["选择 1 个未完成任务"]
-    C --> D["生成 prompt / contract"]
-    D --> E["调用 agent<br/>或只生成 prompt"]
-    E --> F["运行 baseline post<br/>再次跑 init.sh"]
-    F --> G["运行 verifier"]
-    G --> H["运行 evaluator"]
-    H --> I["写 progress / outcome / git commit"]
-```
-
-如果中途某一步失败了：
-
-- 本轮不会算完成
-- harness 会把失败原因写进 `claude-progress.txt`
-- 也会把结构化结果写进 `.agent_harness/session_outcomes/`
-- 如果你已经配置了外部 agent，可以直接再跑下一轮 `run`，让它继续尝试修复
-- 如果你没有配置外部 agent，它不会自己改代码，你需要手动修，或者把 prompt 交给外部 agent
-
-## 什么情况下它会判定“没完成”
-
-下面这些情况都不算完成：
-
-- 仓库本来就是脏的
-- 基础检查失败
-- 任务自己的验证命令失败
-- evaluator 判断为 `fail`
-- evaluator 判断为 `needs_review`
-- 任务虽然验证过了，但 `feature_list.json` 没把它标成完成
-
-## `status` 能看什么
-
-`status` 会告诉你这些关键信息：
-
-- 一共有多少任务
-- 完成了多少
-- 下一个要做哪个任务
-- 最近一次基础检查是否通过
-- 最近一次 session 的 QA 结果
-- 最近的 git log
-- 最近的 progress 记录
-
-## 推荐你怎么用
-
-如果你是第一次用，建议按这个顺序：
-
-1. 先拿一个很小的测试仓库试一下
-2. 先只跑 `init`
-3. 再跑 `run`
-4. 看目标仓库里多出来的文件
-5. 看 `feature_list.json` 和 `claude-progress.txt`
-6. 确认你理解它的节奏以后，再接外部 agent
-
-## 高级用法：扩展点
-
-这一段你可以先跳过。小白先不用看。
-
-可选扩展通过环境变量加载 Python 类或零参工厂，格式固定为 `package.module:Symbol`：
+Set `AGENT_RELAY_PLANNER_COMMAND` to replace the built-in deterministic planner:
 
 ```bash
-export AGENT_HARNESS_PLANNER='my_ext.planner:MyPlanner'
-export AGENT_HARNESS_CONTRACT_BUILDER='my_ext.contracts:build_contract_builder'
-export AGENT_HARNESS_EVALUATOR='my_ext.evaluator:MyEvaluator'
+export AGENT_RELAY_PLANNER_COMMAND='planner-cli --repo {repo_path} --goal {goal_file}'
 ```
 
-它们分别做什么：
+Supported placeholders:
 
-- `AGENT_HARNESS_PLANNER`
-  - 在 `init` 时更智能地拆任务
-- `AGENT_HARNESS_CONTRACT_BUILDER`
-  - 在 `run` 时生成更清楚的本轮目标说明
-- `AGENT_HARNESS_EVALUATOR`
-  - 在验证完成后，再独立判断这轮到底算不算完成
+- `{repo_path}`
+- `{goal_file}`
+- `{default_verification_commands_json}`
 
-如果这些扩展没配，或者配错了：
+The command runs from the target repository and must write JSON to stdout:
 
-- harness 不会直接崩掉
-- 会自动退回默认实现
+```json
+{
+  "project_summary": "Todo CLI",
+  "work_items": [
+    {
+      "id": "todo-001",
+      "title": "Add todo storage",
+      "description": "Persist todos locally.",
+      "acceptance_criteria": ["Todos survive process restarts."],
+      "verification_commands": ["python3 -m unittest discover -s tests"],
+      "status": "pending",
+      "priority": 100,
+      "notes": "Optional planner note"
+    }
+  ]
+}
+```
 
-## 安全限制
+Invalid planner output falls back to the built-in planner and logs a warning.
 
-这个项目默认比较保守，主要是为了少误伤仓库：
+### Evaluator And Contract Builder
 
-- 写操作只允许发生在目标仓库里
-- `init.sh` 和任务验证命令都会先过安全校验
-- 破坏性 git 命令会被拦住
-- 指向仓库外路径的命令会被拦住
-- `.agent_harness/` 会自动加入 `.git/info/exclude`
-
-## 测试命令
+Optional Python extensions still use `package.module:Symbol`:
 
 ```bash
-PYTHONPYCACHEPREFIX=/tmp/agent_harness_pyc python3 -m unittest discover -s tests -v
+export AGENT_RELAY_CONTRACT_BUILDER='my_ext.contracts:build_contract_builder'
+export AGENT_RELAY_EVALUATOR='my_ext.evaluator:MyEvaluator'
 ```
 
-## 常见问题
+If an extension fails to load or returns invalid data, Agent Relay falls back to the default implementation.
 
-### 为什么 `run` 跑了，但代码没变？
+## Artifacts
 
-因为你没有配置 `AGENT_HARNESS_AGENT_COMMAND`。
+- `project_spec.md`: the original goal text.
+- `feature_list.json`: the work item catalog and completion state.
+- `agent-progress.txt`: human-readable session notes.
+- `init.sh`: repository baseline smoke check.
+- `.agent_relay/session_prompts/`: generated prompts.
+- `.agent_relay/session_outcomes/`: structured session outcomes.
 
-### 为什么它要求仓库必须是干净的？
+Legacy repositories with `claude-progress.txt` are supported. `status` can read the legacy file, and `run` migrates it to `agent-progress.txt` when the repository is clean.
 
-因为它想知道“这轮改动到底是谁造成的”。如果你本地先有一堆没提交的改动，它就没法安全判断。
+## Safety Rules
 
-### `feature_list.json` 还是老名字，为什么里面看起来像任务列表？
+- The target repository must be clean before a session starts.
+- Baseline checks and verifier commands run through an allowlist.
+- Destructive git commands are blocked in repository scripts.
+- Paths outside the target repository are rejected for validated commands.
+- `.agent_relay/` and legacy `.agent_harness/` are added to `.git/info/exclude`.
 
-因为文件名为了兼容旧流程没改，但语义已经升级成结构化任务列表了。
+## Tests
 
-### `passes` 和 `steps` 为什么还在？
+```bash
+source .venv/bin/activate
+pytest -q
+```
 
-也是为了兼容旧格式。新逻辑主要看：
+## FAQ
 
-- `status`
-- `acceptance_criteria`
-- `verification_commands`
+### Why did `run` generate a prompt but not change code?
 
-## 兼容说明
+`AGENT_RELAY_AGENT_COMMAND` is not configured. The prompt is ready for an external agent, but the relay will not invent an implementation by itself.
 
-仓库里还保留旧的 `AgentLoop`、checkpoint 和任务队列模块。
+### Who marks a work item completed?
 
-它们现在属于 legacy 兼容层，不是默认入口。正常使用时，优先走：
+Agent Relay does. The external agent should change business code only. After baseline, verifier, and evaluator pass, the relay updates `feature_list.json`.
 
-- `python3 main.py init`
-- `python3 main.py run`
-- `python3 main.py status`
+### Why does the repository need to be clean?
+
+The relay needs a clear boundary around each session so it can verify, record, and commit exactly the changes from that run.
+
+### Why is the file still named `feature_list.json`?
+
+The filename is kept for compatibility. Its current meaning is a structured work item catalog.

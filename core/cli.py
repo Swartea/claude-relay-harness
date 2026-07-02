@@ -12,7 +12,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the command-line parser."""
     parser = argparse.ArgumentParser(
         description=(
-            "Repository-scoped harness for long-running coding sessions. "
+            "Agent Relay Harness for long-running repository coding sessions. "
             "Use 'init' to scaffold repo artifacts, 'run' to execute coding "
             "sessions, and 'status' to inspect progress."
         )
@@ -82,7 +82,7 @@ def main() -> int:
     if args.command == "init":
         harness = RepositoryHarness(args.repo_path)
         result = harness.initialize(args.goal_file)
-        print(f"Initialized harness in {result.repo_path}")
+        print(f"Initialized Agent Relay in {result.repo_path}")
         print(f"Generated {result.feature_count} tracked work items")
         print(f"Initial commit created: {'yes' if result.commit_created else 'no'}")
         return 0
